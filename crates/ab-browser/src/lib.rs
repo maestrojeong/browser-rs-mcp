@@ -427,13 +427,7 @@ impl Browser {
     /// the opener too, since they share an event loop. Only a CDP session that
     /// had the Page domain enabled *before* the dialog opened can see or
     /// dismiss it: attaching afterwards gets "No dialog is showing" while every
-    /// command on the tab times out. So this auto-attaches to every new page
-    /// target while it is paused at start (`waitForDebuggerOnStart`), enables
-    /// the Page domain, resumes it, and accepts dialogs on those sessions.
-    ///
-    /// The guard answers after a short delay so a page-level handler armed
-    /// through `browser_handle_dialog` (e.g. to dismiss or fill a prompt) wins;
-    /// the guard's late answer then just hits "No dialog is showing".
+    /// command on the tab times out.
     pub async fn enable_dialog_guard(&self) -> Result<()> {
         let mut rx = self.client.events();
         let client = self.client.clone();
@@ -758,31 +752,24 @@ fn build_frame_element_js(chain: &[&str], index: usize) -> String {
 /// the top document or any reachable same-origin (nested) iframe document.
 const FRAME_WALK_JS: &str = "((pred) => { const walk = (d, depth) => { if (!d) return false; try { if (pred(d)) return true; } catch (e) {} if (depth > 8) return false; for (const f of d.querySelectorAll('iframe,frame')) { let cd = null; try { cd = f.contentDocument; } catch (e) {} if (cd && walk(cd, depth + 1)) return true; } return false; }; return walk(document, 0); })";
 
-/// How long the dialog guard waits before answering, so an explicit
-/// page-level dialog policy gets to answer first.
+/// Lets an explicit page-level dialog policy answer first.
 const DIALOG_GUARD_DEFER: Duration = Duration::from_millis(300);
-/// Bound for each dialog-guard CDP step.
 const DIALOG_GUARD_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Upper bound on waiting for an iframe-only load after an action.
 const SUBFRAME_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// What `Page::settle` saw right after an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SettleEvent {
-    /// The main frame already fired its load event.
     Loaded,
-    /// The main frame started a cross-document navigation.
     MainNavigation,
-    /// Only a subframe (iframe) started loading.
     SubframeLoading(String),
     /// Same-document navigation or nothing navigation-like.
     SameDocument,
 }
 
 /// Map a CDP page event to a settle decision; `None` means keep listening.
-/// Events without a `frameId` are treated as main-frame events (the previous,
-/// conservative behaviour).
+/// Events without a `frameId` are treated as main-frame events.
 fn classify_settle_event(ev: &CdpEvent, main_frame_id: &str) -> Option<SettleEvent> {
     match ev.method.as_str() {
         "Page.loadEventFired" => Some(SettleEvent::Loaded),
@@ -2205,11 +2192,8 @@ impl Page {
         // takes the no-navigation path below (DOM grace + two paint frames).
         // Waiting for the load there cost the full 30 s on every SPA link click.
         //
-        // Subframe loads are classified separately: the top-level load events
-        // `wait_for_load` listens for never fire for an iframe-only load, so
-        // treating it as a main-frame navigation also cost the full 30 s on
-        // every click that closed an iframe popup, swapped a framed view or
-        // posted a download form into a hidden iframe.
+        // Subframe loads are classified separately: `Page.loadEventFired` never
+        // fires for an iframe-only load.
         let detected = tokio::time::timeout(Duration::from_millis(400), async {
             loop {
                 match rx.recv().await {
@@ -2267,14 +2251,9 @@ impl Page {
         .await;
     }
 
-    /// No navigation: a fixed sleep here was a guess, not a signal, and
-    /// CSS-transition-driven popups (a Material Design menu opening after a
-    /// click, say) can still be mid-animation — with an unpositioned/zero-size
-    /// box — after 350ms, so the very next snapshot/click can target an element
-    /// that isn't where it will end up. Give the DOM a brief grace period, then
-    /// explicitly wait for two paint frames: the first schedules the pending
-    /// style/layout work, the second only fires after it has been painted.
-    /// Bounded so a page that never paints (rare) can't hang us.
+    /// Brief DOM grace period plus two paint frames, so CSS-transition-driven
+    /// popups have a final layout before the next snapshot/click. Bounded so a
+    /// page that never paints can't hang.
     async fn dom_grace(&self) {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let _ = tokio::time::timeout(
@@ -3523,9 +3502,6 @@ impl Page {
     /// Poll until `text` appears in the page (or timeout). Returns whether found.
     pub async fn wait_for_text(&self, text: &str, timeout_ms: u64) -> Result<bool> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        // Searches the top document and every same-origin iframe (recursively):
-        // framed apps render their content inside iframes, which a top-level
-        // innerText check never sees. Cross-origin frames are skipped.
         let expr = format!(
             "{FRAME_WALK_JS}(d => (d.body ? d.body.innerText : '').includes({}))",
             serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
@@ -4835,7 +4811,7 @@ mod tests {
             ),
             Some(SettleEvent::MainNavigation)
         );
-        // No frameId: keep the conservative main-frame behaviour.
+        // No frameId → main frame.
         assert_eq!(
             classify_settle_event(&page_event("Page.frameStartedLoading", json!({})), main),
             Some(SettleEvent::MainNavigation)

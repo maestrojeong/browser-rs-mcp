@@ -996,8 +996,7 @@ fn pointer_refusal(error: impl std::fmt::Display) -> CallToolResult {
     }))
 }
 
-/// Upper bound for each CDP step while importing an external tab, far below
-/// the 30 s request timeout so a blocked tab costs seconds, once.
+/// Per-step bound when importing an external tab (well below the 30 s request timeout).
 const EXTERNAL_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn now_ms() -> u64 {
@@ -1017,9 +1016,8 @@ fn auto_dialog_enabled() -> bool {
     )
 }
 
-/// Arm the dialog handler (accept by default, `browser_handle_dialog` can
-/// change the policy later). Best-effort: a failure only means dialogs stay
-/// unhandled, which was the previous default.
+/// Arm the dialog handler (accept by default; `browser_handle_dialog` can
+/// change the policy). Best-effort.
 async fn enable_default_dialog_handler(page: &Page) {
     if !auto_dialog_enabled() {
         return;
@@ -1036,8 +1034,7 @@ async fn enable_default_dialog_handler(page: &Page) {
     }
 }
 
-/// Tell the caller which page id now tracks a tab whose open failed, so it can
-/// be inspected or closed instead of lingering as an unreachable Chrome tab.
+/// Annotate an open failure with the page id that now tracks the tab.
 fn with_registered_page(mut error: McpError, page_id: &str) -> McpError {
     error.message = format!(
         "{} (the tab is tracked as page {page_id}; close it with browser_close_page or browser_close)",
@@ -1630,11 +1627,8 @@ impl BrowserServer {
 
     /// Import tabs created by page JavaScript or target=_blank into the MCP page map.
     ///
-    /// Fault-tolerant by design: it runs after every act tool, so a tab that
-    /// cannot be imported (e.g. blocked by a JS dialog) must never fail or
-    /// stall the caller's own, already-completed action. Per-tab failures are
-    /// logged and remembered; a tab that imports but cannot be snapshotted is
-    /// still registered (marked stalled) so it stays closable.
+    /// Per-tab failures are logged and remembered in `import_failures`; a tab
+    /// that attaches but can't be snapshotted is registered as stalled.
     async fn sync_external_pages(&self) -> Result<Vec<String>, McpError> {
         let sync = { self.state.lock().await.external_page_sync.clone() };
         let _sync = sync.lock().await;
@@ -1661,7 +1655,6 @@ impl BrowserServer {
         };
         let targets = browser.page_targets().await.map_err(fail)?;
         {
-            // Forget failures for tabs that no longer exist.
             let live: HashSet<&str> = targets.iter().map(|(id, _, _)| id.as_str()).collect();
             let mut st = self.state.lock().await;
             st.import_failures
@@ -1821,9 +1814,7 @@ impl BrowserServer {
         // Arm the dialog handler before navigating: a page that raises an
         // alert during load otherwise blocks every later CDP call on it.
         enable_default_dialog_handler(&page).await;
-        // A failed navigation or snapshot must not orphan the Chrome tab: the
-        // page is still registered (so browser_close / browser_close_page can
-        // reach it) and the error is returned afterwards.
+        // On navigate/snapshot failure, still register the page so the tab stays closable.
         let mut failure: Option<McpError> = None;
         if !url.is_empty() && url != "about:blank" {
             if let Err(error) = page.navigate(url).await {
@@ -1873,9 +1864,8 @@ impl BrowserServer {
         Ok((id, text))
     }
 
-    /// Insert a page into the MCP page map and return its id. `snap` may be
-    /// `None` when the page could not be snapshotted (stalled, dialog-blocked):
-    /// it is still tracked so it can be closed instead of leaking a Chrome tab.
+    /// Insert a page into the MCP page map and return its id. `snap` is `None`
+    /// for a page that could not be snapshotted.
     fn register_page(
         st: &mut State,
         generation: u64,
@@ -3813,9 +3803,6 @@ fn log_writer_from_env() -> (tracing_subscriber::fmt::writer::BoxMakeWriter, boo
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Managed hosts often discard stderr, which hid the per-request CDP timeout
-    // warnings that pinpoint a stalled page. AB_LOG_FILE appends logs to a file
-    // instead so those diagnostics survive.
     let (log_writer, log_ansi) = log_writer_from_env();
     tracing_subscriber::fmt()
         .with_writer(log_writer)
