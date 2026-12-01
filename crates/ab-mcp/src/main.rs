@@ -267,6 +267,10 @@ struct State {
     /// page id, which is the opposite of the truth — they lost their pages too.
     /// An owner clears only its own entry, when it successfully opens a page.
     lost_owners: HashSet<String>,
+    /// External tabs whose import failed (target id -> url at failure time).
+    /// They are skipped until their url changes, so one unreachable tab can't
+    /// add a timeout to every later tool call.
+    import_failures: HashMap<String, String>,
 }
 
 impl Default for State {
@@ -287,6 +291,7 @@ impl Default for State {
             page_owners: HashMap::new(),
             next: 0,
             lost_owners: HashSet::new(),
+            import_failures: HashMap::new(),
         }
     }
 }
@@ -623,7 +628,7 @@ struct WebAuthnArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct WaitArgs {
     page: String,
-    /// Wait until this text appears anywhere on the page.
+    /// Wait until this text appears anywhere on the page (including same-origin iframes).
     #[serde(default)]
     text: Option<String>,
     /// Wait until this CSS selector matches.
@@ -991,6 +996,64 @@ fn pointer_refusal(error: impl std::fmt::Display) -> CallToolResult {
     }))
 }
 
+/// Upper bound for each CDP step while importing an external tab, far below
+/// the 30 s request timeout so a blocked tab costs seconds, once.
+const EXTERNAL_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Whether new and imported pages get the JS-dialog handler by default.
+/// `AB_AUTO_DIALOG=0` restores the old opt-in behaviour (only after
+/// `browser_handle_dialog`).
+fn auto_dialog_enabled() -> bool {
+    !matches!(
+        std::env::var("AB_AUTO_DIALOG").as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
+}
+
+/// Arm the dialog handler (accept by default, `browser_handle_dialog` can
+/// change the policy later). Best-effort: a failure only means dialogs stay
+/// unhandled, which was the previous default.
+async fn enable_default_dialog_handler(page: &Page) {
+    if !auto_dialog_enabled() {
+        return;
+    }
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        page.enable_dialog_handler(),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => warn!(%error, "could not enable default dialog handler"),
+        Err(_) => warn!("timed out enabling default dialog handler"),
+    }
+}
+
+/// Tell the caller which page id now tracks a tab whose open failed, so it can
+/// be inspected or closed instead of lingering as an unreachable Chrome tab.
+fn with_registered_page(mut error: McpError, page_id: &str) -> McpError {
+    error.message = format!(
+        "{} (the tab is tracked as page {page_id}; close it with browser_close_page or browser_close)",
+        error.message
+    )
+    .into();
+    if let Some(data) = error
+        .data
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        data.insert("page".into(), serde_json::json!(page_id));
+    }
+    error
+}
+
 fn enrich_browser_error(mut error: McpError, health: &HealthState) -> McpError {
     let snapshot = health.snapshot.load_full();
     let connected = snapshot
@@ -1192,7 +1255,14 @@ impl BrowserServer {
         }
 
         let browser = match make_browser().await {
-            Ok(browser) => Arc::new(browser),
+            Ok(browser) => {
+                if auto_dialog_enabled() {
+                    if let Err(error) = browser.enable_dialog_guard().await {
+                        warn!(%error, "could not enable the JS dialog guard");
+                    }
+                }
+                Arc::new(browser)
+            }
             Err(error) => {
                 let mut st = self.state.lock().await;
                 st.launching = false;
@@ -1546,11 +1616,29 @@ impl BrowserServer {
         out
     }
 
+    /// `sync_external_pages` for callers whose own action already succeeded:
+    /// a sync problem is logged, never surfaced as the action's failure.
+    async fn sync_external_pages_best_effort(&self) -> Vec<String> {
+        match self.sync_external_pages().await {
+            Ok(added) => added,
+            Err(error) => {
+                warn!("external tab sync failed: {}", error.message);
+                Vec::new()
+            }
+        }
+    }
+
     /// Import tabs created by page JavaScript or target=_blank into the MCP page map.
+    ///
+    /// Fault-tolerant by design: it runs after every act tool, so a tab that
+    /// cannot be imported (e.g. blocked by a JS dialog) must never fail or
+    /// stall the caller's own, already-completed action. Per-tab failures are
+    /// logged and remembered; a tab that imports but cannot be snapshotted is
+    /// still registered (marked stalled) so it stays closable.
     async fn sync_external_pages(&self) -> Result<Vec<String>, McpError> {
         let sync = { self.state.lock().await.external_page_sync.clone() };
         let _sync = sync.lock().await;
-        let (browser, generation, known, target_to_page, page_owners) = {
+        let (browser, generation, known, target_to_page, page_owners, failures) = {
             let mut st = self.state.lock().await;
             Self::reap_dead_browser(&mut st);
             let Some(browser) = st.browser.clone() else {
@@ -1568,24 +1656,75 @@ impl BrowserServer {
                     .map(|(page_id, entry)| (entry.page.target_id().to_string(), page_id.clone()))
                     .collect::<HashMap<_, _>>(),
                 st.page_owners.clone(),
+                st.import_failures.clone(),
             )
         };
         let targets = browser.page_targets().await.map_err(fail)?;
+        {
+            // Forget failures for tabs that no longer exist.
+            let live: HashSet<&str> = targets.iter().map(|(id, _, _)| id.as_str()).collect();
+            let mut st = self.state.lock().await;
+            st.import_failures
+                .retain(|id, _| live.contains(id.as_str()));
+        }
         let new_targets: Vec<(String, String, Option<String>)> = targets
             .into_iter()
-            .filter(|(target_id, url, _)| !known.contains(target_id) && url != "about:blank")
+            .filter(|(target_id, url, _)| {
+                !known.contains(target_id)
+                    && url != "about:blank"
+                    && failures.get(target_id) != Some(url)
+            })
             .collect();
 
         let mut added = Vec::new();
-        for (target_id, _, opener_id) in new_targets {
+        for (target_id, url, opener_id) in new_targets {
             let inherited_owner = opener_id
                 .as_ref()
                 .and_then(|target_id| target_to_page.get(target_id))
                 .and_then(|page_id| page_owners.get(page_id))
                 .cloned();
-            let page = browser.attach_page(&target_id).await.map_err(fail)?;
-            let netlog = page.enable_network_log().await.ok();
-            let snap = page.snapshot().await.map_err(fail)?;
+            let page = match tokio::time::timeout(
+                EXTERNAL_IMPORT_TIMEOUT,
+                browser.attach_page(&target_id),
+            )
+            .await
+            {
+                Ok(Ok(page)) => page,
+                outcome => {
+                    let reason = match outcome {
+                        Ok(Err(error)) => error.to_string(),
+                        _ => "attach timed out".to_string(),
+                    };
+                    warn!(target = %target_id, %url, %reason, "skipping external tab import");
+                    self.state
+                        .lock()
+                        .await
+                        .import_failures
+                        .insert(target_id, url);
+                    continue;
+                }
+            };
+            let netlog = tokio::time::timeout(EXTERNAL_IMPORT_TIMEOUT, page.enable_network_log())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            enable_default_dialog_handler(&page).await;
+            let snap = match tokio::time::timeout(EXTERNAL_IMPORT_TIMEOUT, page.snapshot()).await {
+                Ok(Ok(snap)) => Some(snap),
+                outcome => {
+                    let reason = match outcome {
+                        Ok(Err(error)) => error.to_string(),
+                        _ => "snapshot timed out".to_string(),
+                    };
+                    warn!(
+                        target = %target_id,
+                        %url,
+                        %reason,
+                        "external tab imported without a snapshot (marked stalled)"
+                    );
+                    None
+                }
+            };
             let mut st = self.state.lock().await;
             if st.browser_generation != generation
                 || st
@@ -1604,26 +1743,17 @@ impl BrowserServer {
             {
                 continue;
             }
-            st.next += 1;
-            let id = format!("p{}", st.next);
-            st.pages.insert(
-                id.clone(),
-                PageEntry {
-                    generation,
-                    stalled_at_ms: None,
-                    page,
-                    refs: snap.refs,
-                    last_text: snap.text,
-                    active_typing: None,
-                    netlog,
-                    consolelog: None,
-                    webauthn_authenticator: None,
-                },
+            let stalled = snap.is_none();
+            let id = Self::register_page(
+                &mut st,
+                generation,
+                page,
+                snap,
+                netlog,
+                inherited_owner,
+                stalled,
             );
-            if let Some(owner) = inherited_owner {
-                st.owners.insert(owner.clone(), id.clone());
-                st.page_owners.insert(id.clone(), owner);
-            }
+            st.import_failures.remove(&target_id);
             added.push(id);
             st.health.publish(&st);
         }
@@ -1688,10 +1818,29 @@ impl BrowserServer {
         // Blank page first so the network log captures the navigation itself.
         let page = browser.new_page("about:blank").await.map_err(fail)?;
         let netlog = page.enable_network_log().await.ok();
+        // Arm the dialog handler before navigating: a page that raises an
+        // alert during load otherwise blocks every later CDP call on it.
+        enable_default_dialog_handler(&page).await;
+        // A failed navigation or snapshot must not orphan the Chrome tab: the
+        // page is still registered (so browser_close / browser_close_page can
+        // reach it) and the error is returned afterwards.
+        let mut failure: Option<McpError> = None;
         if !url.is_empty() && url != "about:blank" {
-            page.navigate(url).await.map_err(fail)?;
+            if let Err(error) = page.navigate(url).await {
+                failure = Some(fail(error));
+            }
         }
-        let snap = page.snapshot().await.map_err(fail)?;
+        let snap = if failure.is_none() {
+            match page.snapshot().await {
+                Ok(snap) => Some(snap),
+                Err(error) => {
+                    failure = Some(fail(error));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut st = self.state.lock().await;
         if st.browser_generation != generation
             || st
@@ -1703,30 +1852,61 @@ impl BrowserServer {
             let _ = page.close().await;
             return Err(fail("browser generation changed while opening a page"));
         }
+        let text = snap.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        let id = Self::register_page(
+            &mut st,
+            generation,
+            page,
+            snap,
+            netlog,
+            request_owner(),
+            failure.is_some(),
+        );
+        if let Some(error) = failure {
+            st.health.publish(&st);
+            warn!(page = %id, "page registered after a failed open: {}", error.message);
+            return Err(with_registered_page(error, &id));
+        }
         // Clear only this caller's loss after a page is successfully committed.
         st.lost_owners.remove(&Self::loss_key());
+        st.health.publish(&st);
+        Ok((id, text))
+    }
+
+    /// Insert a page into the MCP page map and return its id. `snap` may be
+    /// `None` when the page could not be snapshotted (stalled, dialog-blocked):
+    /// it is still tracked so it can be closed instead of leaking a Chrome tab.
+    fn register_page(
+        st: &mut State,
+        generation: u64,
+        page: Page,
+        snap: Option<ab_browser::Snapshot>,
+        netlog: Option<NetworkLog>,
+        owner: Option<String>,
+        stalled: bool,
+    ) -> String {
         st.next += 1;
         let id = format!("p{}", st.next);
+        let (refs, last_text) = snap.map(|s| (s.refs, s.text)).unwrap_or_default();
         st.pages.insert(
             id.clone(),
             PageEntry {
                 generation,
-                stalled_at_ms: None,
+                stalled_at_ms: stalled.then(now_ms),
                 page,
-                refs: snap.refs.clone(),
-                last_text: snap.text.clone(),
+                refs,
+                last_text,
                 active_typing: None,
                 netlog,
                 consolelog: None,
                 webauthn_authenticator: None,
             },
         );
-        if let Some(owner) = request_owner() {
+        if let Some(owner) = owner {
             st.owners.insert(owner.clone(), id.clone());
             st.page_owners.insert(id.clone(), owner);
         }
-        st.health.publish(&st);
-        Ok((id, snap.text))
+        id
     }
 
     /// After an action: wait for settle, re-snapshot, diff vs the previous
@@ -1738,7 +1918,7 @@ impl BrowserServer {
         let snap = page.snapshot().await.map_err(fail)?;
         let diff = snapshot_diff(&before, &snap.text);
         self.store_snapshot(&lease, snap.refs, snap.text).await?;
-        let new_pages = self.sync_external_pages().await?;
+        let new_pages = self.sync_external_pages_best_effort().await;
         if new_pages.is_empty() {
             Ok(diff)
         } else {
@@ -2661,7 +2841,9 @@ impl BrowserServer {
     }
 
     /// Wait until text appears or a selector matches (whichever is given).
-    #[tool(description = "Wait for text or a CSS selector to appear")]
+    #[tool(
+        description = "Wait for text or a CSS selector to appear (searches same-origin iframes too)"
+    )]
     async fn browser_wait_for(
         &self,
         Parameters(a): Parameters<WaitArgs>,
@@ -2709,7 +2891,7 @@ impl BrowserServer {
             page.evaluate(&a.expression).await.map_err(fail)?
         };
         let mut output = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
-        let new_pages = self.sync_external_pages().await?;
+        let new_pages = self.sync_external_pages_best_effort().await;
         if !new_pages.is_empty() {
             output.push_str(&format!("\nnew pages: {}", new_pages.join(", ")));
         }
@@ -3550,12 +3732,7 @@ impl rmcp::ServerHandler for BrowserServer {
                         && entry.generation == marker.generation
                         && entry.page.same_identity(&marker.page)
                 }) {
-                    entry.stalled_at_ms = stalled.then(|| {
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64
-                    });
+                    entry.stalled_at_ms = stalled.then(now_ms);
                 }
                 state.health.publish(&state);
             }
@@ -3613,10 +3790,36 @@ impl rmcp::ServerHandler for BrowserServer {
     }
 }
 
+/// Pick the tracing writer: stderr by default, or an append-only file when
+/// `AB_LOG_FILE` is set (ANSI colors off so the file stays greppable). Falls
+/// back to stderr if the file cannot be opened.
+fn log_writer_from_env() -> (tracing_subscriber::fmt::writer::BoxMakeWriter, bool) {
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
+    if let Some(path) = std::env::var_os("AB_LOG_FILE").filter(|p| !p.is_empty()) {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(file) => return (BoxMakeWriter::new(std::sync::Mutex::new(file)), false),
+            Err(error) => eprintln!(
+                "browser-rs: cannot open AB_LOG_FILE {}: {error}; logging to stderr",
+                std::path::Path::new(&path).display()
+            ),
+        }
+    }
+    (BoxMakeWriter::new(std::io::stderr), true)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Managed hosts often discard stderr, which hid the per-request CDP timeout
+    // warnings that pinpoint a stalled page. AB_LOG_FILE appends logs to a file
+    // instead so those diagnostics survive.
+    let (log_writer, log_ansi) = log_writer_from_env();
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(log_writer)
+        .with_ansi(log_ansi)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "ab_mcp=info,ab_browser=info,ab_cdp=warn".into()),
@@ -3674,7 +3877,7 @@ Options:\n\
   -h, --help               Show this help\n\
   -V, --version            Show the browser-rs version\n\
 \n\
-Env equivalents: AB_HTTP, AB_HTTP_CAPABILITY, AB_PROFILE, AB_HEADLESS, AB_NO_STEALTH, AB_CONNECT, AB_CHROME, AB_ALLOW_DETECTABLE_TOOLS.\n";
+Env equivalents: AB_HTTP, AB_HTTP_CAPABILITY, AB_PROFILE, AB_HEADLESS, AB_NO_STEALTH, AB_CONNECT, AB_CHROME, AB_ALLOW_DETECTABLE_TOOLS.\nLogging: AB_LOG_FILE=<path> appends logs to a file instead of stderr; RUST_LOG sets the filter.\n";
 
 #[cfg(test)]
 mod tests {

@@ -11,7 +11,7 @@ mod profile_lock;
 pub mod snapshot;
 pub mod stealth;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -421,6 +421,110 @@ impl Browser {
         })
     }
 
+    /// Keep JavaScript dialogs from wedging tabs the agent has not touched yet.
+    ///
+    /// A dialog blocks its tab — and, for a same-origin `window.open` popup,
+    /// the opener too, since they share an event loop. Only a CDP session that
+    /// had the Page domain enabled *before* the dialog opened can see or
+    /// dismiss it: attaching afterwards gets "No dialog is showing" while every
+    /// command on the tab times out. So this auto-attaches to every new page
+    /// target while it is paused at start (`waitForDebuggerOnStart`), enables
+    /// the Page domain, resumes it, and accepts dialogs on those sessions.
+    ///
+    /// The guard answers after a short delay so a page-level handler armed
+    /// through `browser_handle_dialog` (e.g. to dismiss or fill a prompt) wins;
+    /// the guard's late answer then just hits "No dialog is showing".
+    pub async fn enable_dialog_guard(&self) -> Result<()> {
+        let mut rx = self.client.events();
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            let mut guarded: HashSet<String> = HashSet::new();
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "dialog guard lagged");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                };
+                match ev.method.as_str() {
+                    "Target.attachedToTarget" if ev.session_id.is_none() => {
+                        let Some(child) = ev.params.get("sessionId").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let is_page = ev
+                            .params
+                            .pointer("/targetInfo/type")
+                            .and_then(Value::as_str)
+                            == Some("page");
+                        let child = child.to_string();
+                        if is_page {
+                            guarded.insert(child.clone());
+                        }
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            if is_page {
+                                let _ = tokio::time::timeout(
+                                    DIALOG_GUARD_STEP_TIMEOUT,
+                                    client.send_on(&child, "Page.enable", json!({})),
+                                )
+                                .await;
+                            }
+                            // Always resume: a target left paused would hang.
+                            let _ = tokio::time::timeout(
+                                DIALOG_GUARD_STEP_TIMEOUT,
+                                client.send_on(
+                                    &child,
+                                    "Runtime.runIfWaitingForDebugger",
+                                    json!({}),
+                                ),
+                            )
+                            .await;
+                        });
+                    }
+                    "Target.detachedFromTarget" if ev.session_id.is_none() => {
+                        if let Some(child) = ev.params.get("sessionId").and_then(Value::as_str) {
+                            guarded.remove(child);
+                        }
+                    }
+                    "Page.javascriptDialogOpening" => {
+                        let Some(sid) = ev.session_id.clone().filter(|s| guarded.contains(s))
+                        else {
+                            continue;
+                        };
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(DIALOG_GUARD_DEFER).await;
+                            let _ = tokio::time::timeout(
+                                DIALOG_GUARD_STEP_TIMEOUT,
+                                client.send_on(
+                                    &sid,
+                                    "Page.handleJavaScriptDialog",
+                                    json!({ "accept": true }),
+                                ),
+                            )
+                            .await;
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+        self.client
+            .send(
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": true,
+                    "flatten": true,
+                    "filter": [{ "type": "page", "exclude": false }, { "exclude": true }],
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Open a new tab and attach to it (flatten-mode session).
     pub async fn new_page(&self, url: &str) -> Result<Page> {
         let created = self
@@ -648,6 +752,54 @@ fn build_frame_element_js(chain: &[&str], index: usize) -> String {
   throw new Error('iframe path is empty');
 }})()"#
     )
+}
+
+/// JS prefix: `FRAME_WALK_JS(pred)` returns true if `pred(document)` holds for
+/// the top document or any reachable same-origin (nested) iframe document.
+const FRAME_WALK_JS: &str = "((pred) => { const walk = (d, depth) => { if (!d) return false; try { if (pred(d)) return true; } catch (e) {} if (depth > 8) return false; for (const f of d.querySelectorAll('iframe,frame')) { let cd = null; try { cd = f.contentDocument; } catch (e) {} if (cd && walk(cd, depth + 1)) return true; } return false; }; return walk(document, 0); })";
+
+/// How long the dialog guard waits before answering, so an explicit
+/// page-level dialog policy gets to answer first.
+const DIALOG_GUARD_DEFER: Duration = Duration::from_millis(300);
+/// Bound for each dialog-guard CDP step.
+const DIALOG_GUARD_STEP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on waiting for an iframe-only load after an action.
+const SUBFRAME_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What `Page::settle` saw right after an action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SettleEvent {
+    /// The main frame already fired its load event.
+    Loaded,
+    /// The main frame started a cross-document navigation.
+    MainNavigation,
+    /// Only a subframe (iframe) started loading.
+    SubframeLoading(String),
+    /// Same-document navigation or nothing navigation-like.
+    SameDocument,
+}
+
+/// Map a CDP page event to a settle decision; `None` means keep listening.
+/// Events without a `frameId` are treated as main-frame events (the previous,
+/// conservative behaviour).
+fn classify_settle_event(ev: &CdpEvent, main_frame_id: &str) -> Option<SettleEvent> {
+    match ev.method.as_str() {
+        "Page.loadEventFired" => Some(SettleEvent::Loaded),
+        "Page.frameStartedLoading" | "Page.frameRequestedNavigation" => {
+            match ev.params.get("frameId").and_then(Value::as_str) {
+                Some(frame) if frame != main_frame_id => {
+                    Some(SettleEvent::SubframeLoading(frame.to_string()))
+                }
+                _ => Some(SettleEvent::MainNavigation),
+            }
+        }
+        "Page.navigatedWithinDocument" => match ev.params.get("frameId").and_then(Value::as_str) {
+            Some(frame) if frame != main_frame_id => None,
+            _ => Some(SettleEvent::SameDocument),
+        },
+        _ => None,
+    }
 }
 
 /// Flatten a `Page.getFrameTree` response into `(frameId, name, url)` triples
@@ -2044,53 +2196,94 @@ impl Page {
     pub async fn settle(&self) {
         let mut rx = self.client.events();
         let sid = self.session_id.clone();
+        // In Chrome a page target's main frame id is its target id, so the
+        // main frame can be told apart from subframes without a round trip.
+        let main_frame = self.target_id.clone();
         // Phase 1: within a short window, detect whether a navigation began.
         // A same-document navigation (history.pushState in a single-page app)
         // never fires Page.loadEventFired, so it must not wait for a load: it
         // takes the no-navigation path below (DOM grace + two paint frames).
         // Waiting for the load there cost the full 30 s on every SPA link click.
+        //
+        // Subframe loads are classified separately: the top-level load events
+        // `wait_for_load` listens for never fire for an iframe-only load, so
+        // treating it as a main-frame navigation also cost the full 30 s on
+        // every click that closed an iframe popup, swapped a framed view or
+        // posted a download form into a hidden iframe.
         let detected = tokio::time::timeout(Duration::from_millis(400), async {
             loop {
                 match rx.recv().await {
-                    Ok(ev) if ev.session_id.as_deref() == Some(&sid) => match ev.method.as_str() {
-                        "Page.loadEventFired" => return Some(true),
-                        "Page.frameStartedLoading" | "Page.frameRequestedNavigation" => {
-                            return Some(false)
+                    Ok(ev) if ev.session_id.as_deref() == Some(&sid) => {
+                        if let Some(kind) = classify_settle_event(&ev, &main_frame) {
+                            return kind;
                         }
-                        "Page.navigatedWithinDocument" => return None,
-                        _ => {}
-                    },
+                    }
                     Ok(_) => {}
-                    Err(_) => return None,
+                    Err(_) => return SettleEvent::SameDocument,
                 }
             }
         })
         .await;
 
         match detected {
-            Ok(Some(true)) => {}                                         // already loaded
-            Ok(Some(false)) => self.wait_for_load().await.unwrap_or(()), // nav in flight
-            _ => {
-                // No navigation: a fixed sleep here was a guess, not a
-                // signal, and CSS-transition-driven popups (a Material
-                // Design menu opening after a click, say) can still be
-                // mid-animation — with an unpositioned/zero-size box —
-                // after 350ms, so the very next snapshot/click can target
-                // an element that isn't where it will end up. Give the DOM
-                // a brief grace period, then explicitly wait for two paint
-                // frames: the first schedules the pending style/layout
-                // work, the second only fires after it has been painted.
-                // Bounded so a page that never paints (rare) can't hang us.
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    self.evaluate(
-                        "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
-                    ),
-                )
-                .await;
+            Ok(SettleEvent::Loaded) => {}
+            Ok(SettleEvent::MainNavigation) => self.wait_for_load().await.unwrap_or(()),
+            Ok(SettleEvent::SubframeLoading(frame_id)) => {
+                self.wait_for_subframe(&mut rx, &frame_id).await;
+                self.dom_grace().await;
             }
+            Ok(SettleEvent::SameDocument) | Err(_) => self.dom_grace().await,
         }
+    }
+
+    /// Wait (bounded) for a subframe to stop loading. A frame that turns into
+    /// a download or never finishes must not hold the caller for long.
+    async fn wait_for_subframe(
+        &self,
+        rx: &mut tokio::sync::broadcast::Receiver<CdpEvent>,
+        frame_id: &str,
+    ) {
+        let sid = self.session_id.clone();
+        let _ = tokio::time::timeout(SUBFRAME_SETTLE_TIMEOUT, async {
+            loop {
+                match rx.recv().await {
+                    Ok(ev)
+                        if ev.session_id.as_deref() == Some(&sid)
+                            && matches!(
+                                ev.method.as_str(),
+                                "Page.frameStoppedLoading" | "Page.frameDetached"
+                            )
+                            && ev.params.get("frameId").and_then(Value::as_str)
+                                == Some(frame_id) =>
+                    {
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return,
+                }
+            }
+        })
+        .await;
+    }
+
+    /// No navigation: a fixed sleep here was a guess, not a signal, and
+    /// CSS-transition-driven popups (a Material Design menu opening after a
+    /// click, say) can still be mid-animation — with an unpositioned/zero-size
+    /// box — after 350ms, so the very next snapshot/click can target an element
+    /// that isn't where it will end up. Give the DOM a brief grace period, then
+    /// explicitly wait for two paint frames: the first schedules the pending
+    /// style/layout work, the second only fires after it has been painted.
+    /// Bounded so a page that never paints (rare) can't hang us.
+    async fn dom_grace(&self) {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.evaluate(
+                "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+            ),
+        )
+        .await;
     }
 
     /// Click an element inside an iframe with trusted browser-generated pointer
@@ -3330,8 +3523,11 @@ impl Page {
     /// Poll until `text` appears in the page (or timeout). Returns whether found.
     pub async fn wait_for_text(&self, text: &str, timeout_ms: u64) -> Result<bool> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        // Searches the top document and every same-origin iframe (recursively):
+        // framed apps render their content inside iframes, which a top-level
+        // innerText check never sees. Cross-origin frames are skipped.
         let expr = format!(
-            "(document.body ? document.body.innerText : '').includes({})",
+            "{FRAME_WALK_JS}(d => (d.body ? d.body.innerText : '').includes({}))",
             serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
         );
         loop {
@@ -3349,7 +3545,7 @@ impl Page {
     pub async fn wait_for_selector(&self, selector: &str, timeout_ms: u64) -> Result<bool> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let expr = format!(
-            "!!document.querySelector({})",
+            "{FRAME_WALK_JS}(d => !!d.querySelector({}))",
             serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into())
         );
         loop {
@@ -4594,8 +4790,87 @@ mod tests {
         should_paste_text_for_draw, split_frame_chain, type_ahead_key, us_qwerty_key, FrameAction,
         KeyCombo, KeyModifier, NetEntry, NetState, PageLifecycle, ReadMode, LOG_CAP,
     };
+    use super::{classify_settle_event, SettleEvent};
+    use ab_cdp::CdpEvent;
     use serde_json::json;
     use std::sync::Arc;
+
+    fn page_event(method: &str, params: serde_json::Value) -> CdpEvent {
+        CdpEvent {
+            session_id: Some("s".into()),
+            method: method.into(),
+            params,
+        }
+    }
+
+    #[test]
+    fn settle_treats_subframe_loads_as_subframe_not_main_navigation() {
+        let main = "MAINFRAME";
+        assert_eq!(
+            classify_settle_event(
+                &page_event("Page.frameStartedLoading", json!({ "frameId": "CHILD" })),
+                main
+            ),
+            Some(SettleEvent::SubframeLoading("CHILD".into()))
+        );
+        assert_eq!(
+            classify_settle_event(
+                &page_event(
+                    "Page.frameRequestedNavigation",
+                    json!({ "frameId": "CHILD" })
+                ),
+                main
+            ),
+            Some(SettleEvent::SubframeLoading("CHILD".into()))
+        );
+    }
+
+    #[test]
+    fn settle_main_frame_and_unknown_frame_events_wait_for_load() {
+        let main = "MAINFRAME";
+        assert_eq!(
+            classify_settle_event(
+                &page_event("Page.frameStartedLoading", json!({ "frameId": main })),
+                main
+            ),
+            Some(SettleEvent::MainNavigation)
+        );
+        // No frameId: keep the conservative main-frame behaviour.
+        assert_eq!(
+            classify_settle_event(&page_event("Page.frameStartedLoading", json!({})), main),
+            Some(SettleEvent::MainNavigation)
+        );
+        assert_eq!(
+            classify_settle_event(&page_event("Page.loadEventFired", json!({})), main),
+            Some(SettleEvent::Loaded)
+        );
+    }
+
+    #[test]
+    fn settle_same_document_navigation_only_counts_for_main_frame() {
+        let main = "MAINFRAME";
+        assert_eq!(
+            classify_settle_event(
+                &page_event("Page.navigatedWithinDocument", json!({ "frameId": main })),
+                main
+            ),
+            Some(SettleEvent::SameDocument)
+        );
+        assert_eq!(
+            classify_settle_event(
+                &page_event(
+                    "Page.navigatedWithinDocument",
+                    json!({ "frameId": "CHILD" })
+                ),
+                main
+            ),
+            None
+        );
+        assert_eq!(
+            classify_settle_event(&page_event("Page.domContentEventFired", json!({})), main),
+            None
+        );
+    }
 
     #[test]
     fn logistic_paste_choice_is_centered_on_equal_cost() {
