@@ -1020,6 +1020,19 @@ fn auto_dialog_enabled() -> bool {
     )
 }
 
+/// Whether we are attached to the user's own Chrome (`AB_CONNECT`).
+fn connected_to_user_chrome() -> bool {
+    std::env::var("AB_CONNECT").is_ok()
+}
+
+/// Whether a tab imported from outside the MCP (one it did not open) gets
+/// the blind-accept dialog handler. Under `AB_CONNECT` those are the user's
+/// own tabs: auto-answering their dialogs is exactly the harm the dialog
+/// guard skip avoids. Tabs the MCP opens itself are always armed.
+fn arm_dialog_handler_on_import(connected_to_user_chrome: bool) -> bool {
+    !connected_to_user_chrome
+}
+
 /// Arm the dialog handler (accept by default; `browser_handle_dialog` can
 /// change the policy). Best-effort.
 async fn enable_default_dialog_handler(page: &Page) {
@@ -1264,7 +1277,7 @@ impl BrowserServer {
             Ok(browser) => {
                 // AB_CONNECT attaches to the user's own Chrome; guarding it
                 // would blind-accept dialogs in tabs the user is driving.
-                if auto_dialog_enabled() && std::env::var("AB_CONNECT").is_err() {
+                if auto_dialog_enabled() && !connected_to_user_chrome() {
                     if let Err(error) = browser.enable_dialog_guard().await {
                         warn!(%error, "could not enable the JS dialog guard");
                     }
@@ -1716,7 +1729,9 @@ impl BrowserServer {
                 .await
                 .ok()
                 .and_then(Result::ok);
-            enable_default_dialog_handler(&page).await;
+            if arm_dialog_handler_on_import(connected_to_user_chrome()) {
+                enable_default_dialog_handler(&page).await;
+            }
             let snap = match tokio::time::timeout(EXTERNAL_IMPORT_TIMEOUT, page.snapshot()).await {
                 Ok(Ok(snap)) => Some(snap),
                 outcome => {
@@ -3889,18 +3904,24 @@ Env equivalents: AB_HTTP, AB_HTTP_CAPABILITY, AB_PROFILE, AB_HEADLESS, AB_NO_STE
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_address_is_loopback, constant_time_secret_eq, enforce_scoped_owner,
-        enrich_browser_error, fail, force_scoped_owner_argument, initiate_shutdown,
-        parse_allowed_tools, parse_cli_from, parse_connect_port, release_owner_claim,
-        snapshot_diff, truncate_text, validate_wheel_input, webdriver_value_is_human,
-        BrowserServer, IframeTypeArgs, SseSessions, State, TypeArgs, WebAuthnConfig,
-        DEFAULT_MAX_OUTPUT_LIMIT, HEALTH_DRAINING, HEALTH_LAUNCHING, REQUEST_OWNER,
+        arm_dialog_handler_on_import, bind_address_is_loopback, constant_time_secret_eq,
+        enforce_scoped_owner, enrich_browser_error, fail, force_scoped_owner_argument,
+        initiate_shutdown, parse_allowed_tools, parse_cli_from, parse_connect_port,
+        release_owner_claim, snapshot_diff, truncate_text, validate_wheel_input,
+        webdriver_value_is_human, BrowserServer, IframeTypeArgs, SseSessions, State, TypeArgs,
+        WebAuthnConfig, DEFAULT_MAX_OUTPUT_LIMIT, HEALTH_DRAINING, HEALTH_LAUNCHING, REQUEST_OWNER,
     };
     use rmcp::model::CallToolRequestParams;
     use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::sync::Mutex;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn imported_tabs_are_not_armed_under_ab_connect() {
+        assert!(arm_dialog_handler_on_import(false));
+        assert!(!arm_dialog_handler_on_import(true));
+    }
 
     #[test]
     fn capability_comparison_requires_an_exact_match() {

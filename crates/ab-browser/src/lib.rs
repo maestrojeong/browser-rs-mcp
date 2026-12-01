@@ -228,10 +228,72 @@ pub struct Browser {
     /// Held for the complete lifetime of a Chrome process launched by us.
     /// Closing the descriptor releases the OS-enforced profile ownership.
     profile_lock: tokio::sync::Mutex<Option<ProfileLock>>,
-    /// Target ids with their own `Page::enable_dialog_handler` listener.
-    /// `enable_dialog_guard` skips these: the page's own listener will
-    /// answer per its real policy without racing the guard's blind accept.
-    dialog_handled_targets: Arc<Mutex<HashSet<String>>>,
+    /// Target ids with their own `Page::enable_dialog_handler` listener,
+    /// refcounted per live `PageLifecycle` (several `Page`s may attach to
+    /// one target). `enable_dialog_guard` skips these: the page's own
+    /// listener will answer per its real policy without racing the guard's
+    /// blind accept.
+    dialog_handled_targets: DialogRegistry,
+}
+
+/// Target id -> number of live page lifecycles with their own dialog listener.
+type DialogRegistry = Arc<Mutex<HashMap<String, u32>>>;
+
+/// Count `target_id` as having its own dialog listener, once per lifecycle.
+///
+/// Skipped (returns `false`) if the lifecycle was already torn down: its
+/// listener has exited, so an entry would make the guard ignore dialogs
+/// on that target with nobody left to answer them. The cancellation check
+/// happens under the registry lock, which `PageLifecycle::drop` also takes
+/// after cancelling, so a claim can never outlive its release.
+fn dialog_registry_claim(
+    registry: &Mutex<HashMap<String, u32>>,
+    target_id: &str,
+    cancel: &CancellationToken,
+    counted: &AtomicBool,
+) -> bool {
+    let mut map = registry.lock().unwrap();
+    if cancel.is_cancelled() {
+        return false;
+    }
+    if !counted.swap(true, Ordering::AcqRel) {
+        *map.entry(target_id.to_string()).or_insert(0) += 1;
+    }
+    true
+}
+
+/// Undo this lifecycle's `dialog_registry_claim`, if it made one.
+fn dialog_registry_release(
+    registry: &Mutex<HashMap<String, u32>>,
+    target_id: &str,
+    counted: &AtomicBool,
+) {
+    let mut map = registry.lock().unwrap();
+    if !counted.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(count) = map.get_mut(target_id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(target_id);
+        }
+    }
+}
+
+/// Page targets in a `Target.getTargets` response that the dialog guard has
+/// no session for yet.
+fn unguarded_page_targets(targets: &Value, guarded: &HashMap<String, String>) -> Vec<String> {
+    let known: HashSet<&str> = guarded.values().map(String::as_str).collect();
+    targets
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|info| info.get("type").and_then(Value::as_str) == Some("page"))
+        .filter_map(|info| info.get("targetId").and_then(Value::as_str))
+        .filter(|id| !id.is_empty() && !known.contains(id))
+        .map(str::to_string)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -399,7 +461,7 @@ impl Browser {
             inject_stealth,
             input_profile: InputProfile::sample(),
             profile_lock: tokio::sync::Mutex::new(Some(profile_lock)),
-            dialog_handled_targets: Arc::new(Mutex::new(HashSet::new())),
+            dialog_handled_targets: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -423,7 +485,7 @@ impl Browser {
             inject_stealth: false,
             input_profile: InputProfile::sample(),
             profile_lock: tokio::sync::Mutex::new(None),
-            dialog_handled_targets: Arc::new(Mutex::new(HashSet::new())),
+            dialog_handled_targets: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -446,11 +508,37 @@ impl Browser {
                     Ok(ev) => ev,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         // A missed attachedToTarget would leave that target
-                        // paused forever; re-issuing setAutoAttach re-syncs it.
-                        warn!(skipped, "dialog guard lagged; re-syncing auto-attach");
-                        let _ = client
-                            .send("Target.setAutoAttach", dialog_guard_auto_attach_params())
+                        // unguarded (and possibly paused). Chromium won't
+                        // re-announce a target it already auto-attached, so
+                        // attach to every page we hold no session for.
+                        warn!(skipped, "dialog guard lagged; re-attaching unguarded pages");
+                        let Ok(Ok(targets)) = tokio::time::timeout(
+                            DIALOG_GUARD_STEP_TIMEOUT,
+                            client.send("Target.getTargets", json!({})),
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        for target_id in unguarded_page_targets(&targets, &guarded) {
+                            let attached = tokio::time::timeout(
+                                DIALOG_GUARD_STEP_TIMEOUT,
+                                client.send(
+                                    "Target.attachToTarget",
+                                    json!({ "targetId": target_id, "flatten": true }),
+                                ),
+                            )
                             .await;
+                            let Some(child) = attached
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .and_then(|r| r.get("sessionId")?.as_str().map(str::to_string))
+                            else {
+                                continue;
+                            };
+                            guarded.insert(child.clone(), target_id);
+                            spawn_dialog_guard_setup(client.clone(), child, true);
+                        }
                         continue;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -466,6 +554,10 @@ impl Browser {
                             .and_then(Value::as_str)
                             == Some("page");
                         let child = child.to_string();
+                        if guarded.contains_key(&child) {
+                            // Already set up by the lagged-recovery attach.
+                            continue;
+                        }
                         if is_page {
                             let target_id = ev
                                 .params
@@ -475,26 +567,7 @@ impl Browser {
                                 .to_string();
                             guarded.insert(child.clone(), target_id);
                         }
-                        let client = client.clone();
-                        tokio::spawn(async move {
-                            if is_page {
-                                let _ = tokio::time::timeout(
-                                    DIALOG_GUARD_STEP_TIMEOUT,
-                                    client.send_on(&child, "Page.enable", json!({})),
-                                )
-                                .await;
-                            }
-                            // Always resume: a target left paused would hang.
-                            let _ = tokio::time::timeout(
-                                DIALOG_GUARD_STEP_TIMEOUT,
-                                client.send_on(
-                                    &child,
-                                    "Runtime.runIfWaitingForDebugger",
-                                    json!({}),
-                                ),
-                            )
-                            .await;
-                        });
+                        spawn_dialog_guard_setup(client.clone(), child, is_page);
                     }
                     "Target.detachedFromTarget" if ev.session_id.is_none() => {
                         if let Some(child) = ev.params.get("sessionId").and_then(Value::as_str) {
@@ -508,7 +581,11 @@ impl Browser {
                         let Some(target_id) = guarded.get(&sid) else {
                             continue;
                         };
-                        if dialog_handled_targets.lock().unwrap().contains(target_id) {
+                        if dialog_handled_targets
+                            .lock()
+                            .unwrap()
+                            .contains_key(target_id)
+                        {
                             // Its own listener will answer this.
                             continue;
                         }
@@ -617,6 +694,7 @@ impl Browser {
                 cancel: CancellationToken::new(),
                 target_id: target_id.to_string(),
                 dialog_handled_targets: self.dialog_handled_targets.clone(),
+                dialog_counted: Arc::new(AtomicBool::new(false)),
             }),
         })
     }
@@ -789,6 +867,109 @@ const DIALOG_GUARD_DEFER: Duration = Duration::from_millis(300);
 const DIALOG_GUARD_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SUBFRAME_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+/// After a watched subframe settles (or its wait times out), keep watching
+/// this long for a main-frame navigation that lands just behind it.
+const SUBFRAME_MAIN_NAV_GRACE: Duration = Duration::from_millis(300);
+
+/// Guard-session setup: enable the Page domain (pages only) so dialogs are
+/// seen, then always resume a target paused by `waitForDebuggerOnStart`.
+fn spawn_dialog_guard_setup(client: CdpClient, child: String, is_page: bool) {
+    tokio::spawn(async move {
+        if is_page {
+            let _ = tokio::time::timeout(
+                DIALOG_GUARD_STEP_TIMEOUT,
+                client.send_on(&child, "Page.enable", json!({})),
+            )
+            .await;
+        }
+        // Always resume: a target left paused would hang.
+        let _ = tokio::time::timeout(
+            DIALOG_GUARD_STEP_TIMEOUT,
+            client.send_on(&child, "Runtime.runIfWaitingForDebugger", json!({})),
+        )
+        .await;
+    });
+}
+
+/// What one event means to `Page::wait_for_subframe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubframeWatch {
+    /// The main frame started navigating: escalate to a full load wait.
+    MainNavigation,
+    /// The watched subframe stopped loading or went away.
+    SubframeDone,
+}
+
+fn classify_subframe_event(
+    ev: &CdpEvent,
+    frame_id: &str,
+    main_frame_id: &str,
+) -> Option<SubframeWatch> {
+    if matches!(
+        classify_settle_event(ev, main_frame_id),
+        Some(SettleEvent::MainNavigation)
+    ) {
+        return Some(SubframeWatch::MainNavigation);
+    }
+    (matches!(
+        ev.method.as_str(),
+        "Page.frameStoppedLoading" | "Page.frameDetached"
+    ) && ev.params.get("frameId").and_then(Value::as_str) == Some(frame_id))
+    .then_some(SubframeWatch::SubframeDone)
+}
+
+/// Read events until one decides the subframe wait; `None` means the stream
+/// closed. With `main_only`, only a main-frame navigation ends the watch.
+async fn watch_subframe(
+    rx: &mut tokio::sync::broadcast::Receiver<CdpEvent>,
+    sid: &str,
+    frame_id: &str,
+    main_frame_id: &str,
+    main_only: bool,
+) -> Option<SubframeWatch> {
+    loop {
+        match rx.recv().await {
+            Ok(ev) if ev.session_id.as_deref() == Some(sid) => {
+                match classify_subframe_event(&ev, frame_id, main_frame_id) {
+                    Some(SubframeWatch::SubframeDone) if main_only => {}
+                    Some(outcome) => return Some(outcome),
+                    None => {}
+                }
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// What one event means to `Page::wait_for_load_on`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadWait {
+    Done,
+    DomReady,
+}
+
+fn classify_load_event(ev: &CdpEvent, main_frame_id: &str) -> Option<LoadWait> {
+    match ev.method.as_str() {
+        "Page.loadEventFired" => Some(LoadWait::Done),
+        // A main-frame navigation that turns into a download (or is
+        // otherwise aborted) stops loading without ever firing a load or
+        // DOMContentLoaded event. Normal loads fire this after the load
+        // event, so it never cuts one short.
+        "Page.frameStoppedLoading"
+            if ev
+                .params
+                .get("frameId")
+                .and_then(Value::as_str)
+                .is_none_or(|frame| frame == main_frame_id) =>
+        {
+            Some(LoadWait::Done)
+        }
+        "Page.domContentEventFired" => Some(LoadWait::DomReady),
+        _ => None,
+    }
+}
 
 /// What `Page::settle` saw right after an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -956,16 +1137,21 @@ pub struct Page {
 struct PageLifecycle {
     cancel: CancellationToken,
     target_id: String,
-    dialog_handled_targets: Arc<Mutex<HashSet<String>>>,
+    dialog_handled_targets: DialogRegistry,
+    /// Whether this lifecycle holds a count in `dialog_handled_targets`.
+    dialog_counted: Arc<AtomicBool>,
 }
 
 impl Drop for PageLifecycle {
     fn drop(&mut self) {
+        // Cancel before releasing: a claim racing this drop either sees the
+        // cancellation (and skips) or lands first and is released here.
         self.cancel.cancel();
-        self.dialog_handled_targets
-            .lock()
-            .unwrap()
-            .remove(&self.target_id);
+        dialog_registry_release(
+            &self.dialog_handled_targets,
+            &self.target_id,
+            &self.dialog_counted,
+        );
     }
 }
 
@@ -1174,13 +1360,14 @@ impl Page {
                     if ev.session_id.as_deref() != Some(&self.session_id) {
                         continue;
                     }
-                    if ev.method == "Page.loadEventFired" {
-                        return Ok(());
-                    }
-                    if ev.method == "Page.domContentEventFired" && !dom_ready {
-                        dom_ready = true;
-                        deadline =
-                            deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+                    match classify_load_event(&ev, &self.target_id) {
+                        Some(LoadWait::Done) => return Ok(()),
+                        Some(LoadWait::DomReady) if !dom_ready => {
+                            dom_ready = true;
+                            deadline =
+                                deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+                        }
+                        _ => {}
                     }
                 }
                 Ok(Err(_)) => return Ok(()), // lagged/closed: proceed best-effort
@@ -2256,7 +2443,9 @@ impl Page {
 
         match detected {
             Ok(SettleEvent::Loaded) => {}
-            Ok(SettleEvent::MainNavigation) => self.wait_for_load().await.unwrap_or(()),
+            // Keep consuming the same stream: a fresh subscription would
+            // drop events already queued (e.g. the load event itself).
+            Ok(SettleEvent::MainNavigation) => self.wait_for_load_on(rx).await.unwrap_or(()),
             Ok(SettleEvent::SubframeLoading(frame_id)) => {
                 // A real main-frame nav can still arrive after the subframe
                 // event won phase 1; escalate to the full wait if it does.
@@ -2264,7 +2453,7 @@ impl Page {
                     .wait_for_subframe(&mut rx, &frame_id, &main_frame)
                     .await
                 {
-                    self.wait_for_load().await.unwrap_or(());
+                    self.wait_for_load_on(rx).await.unwrap_or(());
                 } else {
                     self.dom_grace().await;
                 }
@@ -2275,41 +2464,35 @@ impl Page {
 
     /// Wait (bounded) for a subframe to stop loading. Returns `true` if a
     /// main-frame navigation was seen instead, so the caller should escalate
-    /// to `wait_for_load`. A frame that turns into a download or never
-    /// finishes must not hold the caller for long.
+    /// to `wait_for_load_on`. A frame that turns into a download or never
+    /// finishes must not hold the caller for long. Once the subframe is done
+    /// (or the wait times out) a short grace window still watches for a
+    /// main-frame navigation landing right behind it.
     async fn wait_for_subframe(
         &self,
         rx: &mut tokio::sync::broadcast::Receiver<CdpEvent>,
         frame_id: &str,
         main_frame_id: &str,
     ) -> bool {
-        let sid = self.session_id.clone();
-        tokio::time::timeout(SUBFRAME_SETTLE_TIMEOUT, async {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) if ev.session_id.as_deref() == Some(&sid) => {
-                        if matches!(
-                            classify_settle_event(&ev, main_frame_id),
-                            Some(SettleEvent::MainNavigation)
-                        ) {
-                            return true;
-                        }
-                        if matches!(
-                            ev.method.as_str(),
-                            "Page.frameStoppedLoading" | "Page.frameDetached"
-                        ) && ev.params.get("frameId").and_then(Value::as_str) == Some(frame_id)
-                        {
-                            return false;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => return false,
-                }
-            }
-        })
+        let sid = self.session_id.as_str();
+        match tokio::time::timeout(
+            SUBFRAME_SETTLE_TIMEOUT,
+            watch_subframe(rx, sid, frame_id, main_frame_id, false),
+        )
         .await
-        .unwrap_or(false)
+        {
+            Ok(Some(SubframeWatch::MainNavigation)) => return true,
+            Ok(None) => return false,
+            Ok(Some(SubframeWatch::SubframeDone)) | Err(_) => {}
+        }
+        matches!(
+            tokio::time::timeout(
+                SUBFRAME_MAIN_NAV_GRACE,
+                watch_subframe(rx, sid, frame_id, main_frame_id, true),
+            )
+            .await,
+            Ok(Some(SubframeWatch::MainNavigation))
+        )
     }
 
     /// Brief DOM grace period plus two paint frames, so CSS-transition-driven
@@ -3958,6 +4141,7 @@ impl Page {
         let started = self.dialog_handler_started.clone();
         let target_id = self.target_id.clone();
         let dialog_handled_targets = self.lifecycle.dialog_handled_targets.clone();
+        let dialog_counted = self.lifecycle.dialog_counted.clone();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             if let Err(error) = client.send_on(&sid, "Page.enable", json!({})).await {
@@ -3967,8 +4151,15 @@ impl Page {
             }
             // Let `enable_dialog_guard` know this target now has its own
             // listener, so it skips blind-accepting dialogs here and leaves
-            // them to the real policy below.
-            dialog_handled_targets.lock().unwrap().insert(target_id);
+            // them to the real policy below. If the page was already dropped
+            // (the caller gave up waiting), the listener below exits at once
+            // and must not be registered.
+            dialog_registry_claim(
+                &dialog_handled_targets,
+                &target_id,
+                &cancel,
+                &dialog_counted,
+            );
             let _ = done_tx.send(Ok(()));
             let mut rx = client.events();
             while let Some(ev) = next_event(&mut rx, &cancel).await {
@@ -4014,7 +4205,13 @@ impl Page {
         match done_rx.await {
             Ok(Ok(())) => Ok(true),
             Ok(Err(error)) => Err(error.into()),
-            Err(_) => Ok(true),
+            // The setup task died (panicked) before reporting: no listener.
+            Err(_) => {
+                self.dialog_handler_started.store(false, Ordering::Release);
+                Err(BrowserError::Protocol(
+                    "dialog handler setup task ended unexpectedly".into(),
+                ))
+            }
         }
     }
 
@@ -4842,10 +5039,16 @@ mod tests {
         should_paste_text_for_draw, split_frame_chain, type_ahead_key, us_qwerty_key, FrameAction,
         KeyCombo, KeyModifier, NetEntry, NetState, PageLifecycle, ReadMode, LOG_CAP,
     };
-    use super::{classify_settle_event, SettleEvent};
+    use super::{
+        classify_load_event, classify_settle_event, classify_subframe_event, dialog_registry_claim,
+        dialog_registry_release, unguarded_page_targets, LoadWait, SettleEvent, SubframeWatch,
+    };
     use ab_cdp::CdpEvent;
     use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
 
     fn page_event(method: &str, params: serde_json::Value) -> CdpEvent {
         CdpEvent {
@@ -4853,6 +5056,154 @@ mod tests {
             method: method.into(),
             params,
         }
+    }
+
+    #[test]
+    fn dialog_registry_is_refcounted_per_lifecycle() {
+        let registry = std::sync::Mutex::new(HashMap::new());
+        let (real_cancel, real_counted) = (CancellationToken::new(), AtomicBool::new(false));
+        let (dup_cancel, dup_counted) = (CancellationToken::new(), AtomicBool::new(false));
+        assert!(dialog_registry_claim(
+            &registry,
+            "t",
+            &real_cancel,
+            &real_counted
+        ));
+        // A repeated claim by the same lifecycle does not double count.
+        assert!(dialog_registry_claim(
+            &registry,
+            "t",
+            &real_cancel,
+            &real_counted
+        ));
+        assert!(dialog_registry_claim(
+            &registry,
+            "t",
+            &dup_cancel,
+            &dup_counted
+        ));
+        assert_eq!(registry.lock().unwrap().get("t"), Some(&2));
+        // Discarding a short-lived duplicate keeps the live page registered.
+        dup_cancel.cancel();
+        dialog_registry_release(&registry, "t", &dup_counted);
+        dialog_registry_release(&registry, "t", &dup_counted);
+        assert_eq!(registry.lock().unwrap().get("t"), Some(&1));
+        real_cancel.cancel();
+        dialog_registry_release(&registry, "t", &real_counted);
+        assert!(registry.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dialog_registry_skips_claims_for_dropped_lifecycles() {
+        let registry = std::sync::Mutex::new(HashMap::new());
+        let cancel = CancellationToken::new();
+        let counted = AtomicBool::new(false);
+        cancel.cancel();
+        assert!(!dialog_registry_claim(&registry, "t", &cancel, &counted));
+        assert!(registry.lock().unwrap().is_empty());
+        // Releasing without a claim must not touch another lifecycle's count.
+        registry.lock().unwrap().insert("t".to_string(), 1);
+        dialog_registry_release(&registry, "t", &counted);
+        assert_eq!(registry.lock().unwrap().get("t"), Some(&1));
+    }
+
+    #[test]
+    fn dropping_a_registered_page_lifecycle_releases_its_count() {
+        let registry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let lifecycle = |registry: &Arc<std::sync::Mutex<HashMap<String, u32>>>| PageLifecycle {
+            cancel: CancellationToken::new(),
+            target_id: "t".into(),
+            dialog_handled_targets: registry.clone(),
+            dialog_counted: Arc::new(AtomicBool::new(false)),
+        };
+        let real = lifecycle(&registry);
+        let duplicate = lifecycle(&registry);
+        let unclaimed = lifecycle(&registry);
+        for l in [&real, &duplicate] {
+            assert!(dialog_registry_claim(
+                &registry,
+                &l.target_id,
+                &l.cancel,
+                &l.dialog_counted
+            ));
+        }
+        drop(unclaimed);
+        drop(duplicate);
+        assert!(registry.lock().unwrap().contains_key("t"));
+        drop(real);
+        assert!(registry.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lagged_guard_recovery_attaches_only_unguarded_pages() {
+        let guarded = HashMap::from([("s1".to_string(), "A".to_string())]);
+        let targets = json!({ "targetInfos": [
+            { "targetId": "A", "type": "page" },
+            { "targetId": "B", "type": "page" },
+            { "targetId": "W", "type": "service_worker" },
+            { "targetId": "", "type": "page" },
+        ]});
+        assert_eq!(unguarded_page_targets(&targets, &guarded), vec!["B"]);
+        assert!(unguarded_page_targets(&json!({}), &guarded).is_empty());
+    }
+
+    #[test]
+    fn subframe_watch_escalates_on_main_navigation_and_ends_on_subframe_stop() {
+        let main = "MAINFRAME";
+        let ev = |method: &str, frame: &str| page_event(method, json!({ "frameId": frame }));
+        assert_eq!(
+            classify_subframe_event(&ev("Page.frameStartedLoading", main), "SUB", main),
+            Some(SubframeWatch::MainNavigation)
+        );
+        assert_eq!(
+            classify_subframe_event(&ev("Page.frameStoppedLoading", "SUB"), "SUB", main),
+            Some(SubframeWatch::SubframeDone)
+        );
+        assert_eq!(
+            classify_subframe_event(&ev("Page.frameDetached", "SUB"), "SUB", main),
+            Some(SubframeWatch::SubframeDone)
+        );
+        assert_eq!(
+            classify_subframe_event(&ev("Page.frameStoppedLoading", "OTHER"), "SUB", main),
+            None
+        );
+        assert_eq!(
+            classify_subframe_event(&ev("Page.frameStartedLoading", "OTHER"), "SUB", main),
+            None
+        );
+    }
+
+    #[test]
+    fn load_wait_ends_on_main_frame_stop_for_downloads() {
+        let main = "MAINFRAME";
+        assert_eq!(
+            classify_load_event(&page_event("Page.loadEventFired", json!({})), main),
+            Some(LoadWait::Done)
+        );
+        assert_eq!(
+            classify_load_event(
+                &page_event("Page.frameStoppedLoading", json!({ "frameId": main })),
+                main
+            ),
+            Some(LoadWait::Done)
+        );
+        // A subframe finishing must not end the main-frame wait.
+        assert_eq!(
+            classify_load_event(
+                &page_event("Page.frameStoppedLoading", json!({ "frameId": "SUB" })),
+                main
+            ),
+            None
+        );
+        // DOMContentLoaded still only shortens the deadline (grace path).
+        assert_eq!(
+            classify_load_event(&page_event("Page.domContentEventFired", json!({})), main),
+            Some(LoadWait::DomReady)
+        );
+        assert_eq!(
+            classify_load_event(&page_event("Page.frameStartedLoading", json!({})), main),
+            None
+        );
     }
 
     #[test]
@@ -4977,9 +5328,8 @@ mod tests {
         let lifecycle = Arc::new(PageLifecycle {
             cancel: tokio_util::sync::CancellationToken::new(),
             target_id: "t1".into(),
-            dialog_handled_targets: Arc::new(std::sync::Mutex::new(
-                std::collections::HashSet::new(),
-            )),
+            dialog_handled_targets: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            dialog_counted: Arc::new(AtomicBool::new(false)),
         });
         let cancel = lifecycle.cancel.clone();
         let second_page_handle = lifecycle.clone();
