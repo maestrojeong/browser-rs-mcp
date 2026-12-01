@@ -267,10 +267,11 @@ struct State {
     /// page id, which is the opposite of the truth — they lost their pages too.
     /// An owner clears only its own entry, when it successfully opens a page.
     lost_owners: HashSet<String>,
-    /// External tabs whose import failed (target id -> url at failure time).
-    /// They are skipped until their url changes, so one unreachable tab can't
-    /// add a timeout to every later tool call.
-    import_failures: HashMap<String, String>,
+    /// External tabs whose import failed: target id -> (url at failure time,
+    /// retry-after ms). Skipped until their url changes or the backoff
+    /// passes, so one unreachable tab can't add a timeout to every later
+    /// tool call, but is eventually retried instead of skipped forever.
+    import_failures: HashMap<String, (String, u64)>,
 }
 
 impl Default for State {
@@ -999,6 +1000,9 @@ fn pointer_refusal(error: impl std::fmt::Display) -> CallToolResult {
 /// Per-step bound when importing an external tab (well below the 30 s request timeout).
 const EXTERNAL_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How long an external tab stays skipped after a failed import attempt.
+const EXTERNAL_IMPORT_RETRY_BACKOFF_MS: u64 = 60_000;
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1032,6 +1036,11 @@ async fn enable_default_dialog_handler(page: &Page) {
         Ok(Err(error)) => warn!(%error, "could not enable default dialog handler"),
         Err(_) => warn!("timed out enabling default dialog handler"),
     }
+}
+
+/// The `fail()`-assigned error class, if any (e.g. `"page_stalled"`).
+fn error_class(error: &McpError) -> Option<&str> {
+    error.data.as_ref()?.get("class")?.as_str()
 }
 
 /// Annotate an open failure with the page id that now tracks the tab.
@@ -1253,7 +1262,9 @@ impl BrowserServer {
 
         let browser = match make_browser().await {
             Ok(browser) => {
-                if auto_dialog_enabled() {
+                // AB_CONNECT attaches to the user's own Chrome; guarding it
+                // would blind-accept dialogs in tabs the user is driving.
+                if auto_dialog_enabled() && std::env::var("AB_CONNECT").is_err() {
                     if let Err(error) = browser.enable_dialog_guard().await {
                         warn!(%error, "could not enable the JS dialog guard");
                     }
@@ -1660,12 +1671,17 @@ impl BrowserServer {
             st.import_failures
                 .retain(|id, _| live.contains(id.as_str()));
         }
+        let now = now_ms();
         let new_targets: Vec<(String, String, Option<String>)> = targets
             .into_iter()
             .filter(|(target_id, url, _)| {
                 !known.contains(target_id)
                     && url != "about:blank"
-                    && failures.get(target_id) != Some(url)
+                    && !failures
+                        .get(target_id)
+                        .is_some_and(|(failed_url, retry_after)| {
+                            failed_url == url && now < *retry_after
+                        })
             })
             .collect();
 
@@ -1689,11 +1705,10 @@ impl BrowserServer {
                         _ => "attach timed out".to_string(),
                     };
                     warn!(target = %target_id, %url, %reason, "skipping external tab import");
-                    self.state
-                        .lock()
-                        .await
-                        .import_failures
-                        .insert(target_id, url);
+                    self.state.lock().await.import_failures.insert(
+                        target_id,
+                        (url, now_ms() + EXTERNAL_IMPORT_RETRY_BACKOFF_MS),
+                    );
                     continue;
                 }
             };
@@ -1844,6 +1859,11 @@ impl BrowserServer {
             return Err(fail("browser generation changed while opening a page"));
         }
         let text = snap.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        // Only the 30s stall-timeout class counts as a stalled page, not
+        // any navigate/snapshot error.
+        let stalled = failure
+            .as_ref()
+            .is_some_and(|error| error_class(error) == Some("page_stalled"));
         let id = Self::register_page(
             &mut st,
             generation,
@@ -1851,7 +1871,7 @@ impl BrowserServer {
             snap,
             netlog,
             request_owner(),
-            failure.is_some(),
+            stalled,
         );
         if let Some(error) = failure {
             st.health.publish(&st);
