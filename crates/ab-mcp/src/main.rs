@@ -707,6 +707,33 @@ struct FillFormArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct BatchStep {
+    /// Tool name to call, e.g. "browser_click". Must be a browser_* tool;
+    /// `browser_batch` itself is rejected to avoid unbounded recursion.
+    tool: String,
+    /// Arguments for this step, matching that tool's own input schema.
+    /// `page` carries over from the previous step's arguments when a later
+    /// step omits it, so a chain of actions on the same page doesn't have to
+    /// repeat the page id every time.
+    #[serde(default)]
+    arguments: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct BatchArgs {
+    /// Steps to run in order, each one a full browser_* tool call.
+    steps: Vec<BatchStep>,
+    /// Stop at the first failing step (default true). When false, failed
+    /// steps are reported inline and the remaining steps still run.
+    #[serde(default = "default_bail")]
+    bail: bool,
+}
+
+fn default_bail() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct ResizeArgs {
     page: String,
     width: u32,
@@ -950,6 +977,24 @@ async fn make_browser() -> ab_browser::Result<Browser> {
         ..Default::default()
     })
     .await
+}
+
+/// First-line "page <id>" convention used by browser_navigate/browser_new_page
+/// output: pull the id back out so `browser_batch` can carry it into the next
+/// untagged step without the caller having to round-trip it itself.
+fn leading_page_id(text: &str) -> Option<&str> {
+    text.lines().next()?.strip_prefix("page ")
+}
+
+/// Flatten a tool result's text content blocks for re-display inside a
+/// `browser_batch` step report.
+fn result_text(result: &CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn ok(s: impl Into<String>) -> CallToolResult {
@@ -2956,6 +3001,83 @@ impl BrowserServer {
             "filled {done} field(s) on {}\n\n{}",
             a.page, diff
         )))
+    }
+
+    /// Run several browser_* tool calls in one MCP round trip. Each call back
+    /// to the caller after a single action costs far more than the action
+    /// itself once a model is deciding the next step, so collapsing a whole
+    /// chain (open -> act -> verify) into one tool call is the single biggest
+    /// lever on wall-clock time for a model-driven caller.
+    #[tool(
+        description = "Run multiple browser_* tool calls in sequence, in one MCP round trip. Each step is {tool, arguments} using that tool's own input schema; `page` carries over from the previous step's arguments when a later step omits it. Stops at the first error unless bail=false (default true). Returns each step's own output, in order. browser_batch cannot call itself."
+    )]
+    async fn browser_batch(
+        &self,
+        Parameters(a): Parameters<BatchArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        if a.steps.is_empty() {
+            return Err(McpError::invalid_params(
+                "browser_batch needs at least one step",
+                None,
+            ));
+        }
+        let mut outputs: Vec<String> = Vec::with_capacity(a.steps.len());
+        let mut carried_page: Option<serde_json::Value> = None;
+        for (i, step) in a.steps.into_iter().enumerate() {
+            if step.tool == "browser_batch" {
+                outputs.push(format!(
+                    "[{i}] browser_batch: error: a batch cannot call itself"
+                ));
+                if a.bail {
+                    return Ok(ok(outputs.join("\n\n")));
+                }
+                continue;
+            }
+            let mut arguments = step.arguments.unwrap_or_default();
+            if !arguments.contains_key("page") {
+                if let Some(page) = carried_page.clone() {
+                    arguments.insert("page".to_string(), page);
+                }
+            }
+            if let Some(page) = arguments.get("page").cloned() {
+                carried_page = Some(page);
+            }
+            let request = CallToolRequestParams::new(step.tool.clone()).with_arguments(arguments);
+            // Re-enter the full dispatch path (owner scoping, secret-broker
+            // transform/redaction, output masking, tool allowlist) rather than
+            // the bare tool router, so a batched step is indistinguishable
+            // from the same call made directly.
+            match rmcp::ServerHandler::call_tool(self, request, context.clone()).await {
+                Ok(result) => {
+                    let text = result_text(&result);
+                    if result.is_error == Some(true) {
+                        outputs.push(format!("[{i}] {}: error\n{text}", step.tool));
+                        if a.bail {
+                            return Ok(ok(outputs.join("\n\n")));
+                        }
+                    } else {
+                        // Tools that open a page (navigate, new_page) only
+                        // report the id they assigned in their own output
+                        // text ("page p3\n..."), never back through the
+                        // input arguments. Prefer that over whatever `page`
+                        // the step was called with, so the next untagged
+                        // step lands on the page this one just produced.
+                        if let Some(id) = leading_page_id(&text) {
+                            carried_page = Some(serde_json::Value::String(id.to_string()));
+                        }
+                        outputs.push(format!("[{i}] {}:\n{text}", step.tool));
+                    }
+                }
+                Err(err) => {
+                    outputs.push(format!("[{i}] {}: error: {err}", step.tool));
+                    if a.bail {
+                        return Ok(ok(outputs.join("\n\n")));
+                    }
+                }
+            }
+        }
+        Ok(ok(outputs.join("\n\n")))
     }
 
     /// Save the page as a PDF file; returns the path. (Headless mode only.)

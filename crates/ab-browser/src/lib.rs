@@ -866,7 +866,18 @@ fn dialog_guard_auto_attach_params() -> Value {
 const DIALOG_GUARD_DEFER: Duration = Duration::from_millis(300);
 const DIALOG_GUARD_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SUBFRAME_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+// A subframe that starts loading after an action is very often an ad
+// slot, tracking pixel, or recommendation widget: it keeps "loading"
+// (lazy scripts, refreshing ad networks) long after anything the agent
+// cares about has already settled. Waiting the old 3s budget for it to
+// finish turned every action on an ad-heavy page into a multi-second
+// stall. Bound this to the same short window used elsewhere in this
+// file for "did something real happen" (see the phase-1 detection
+// window above) instead of a full load wait; a subframe that is still
+// loading past this falls through to `dom_grace()` below, and a main-
+// frame navigation landing right behind it is still caught by
+// `SUBFRAME_MAIN_NAV_GRACE`.
+const SUBFRAME_SETTLE_TIMEOUT: Duration = Duration::from_millis(400);
 /// After a watched subframe settles (or its wait times out), keep watching
 /// this long for a main-frame navigation that lands just behind it.
 const SUBFRAME_MAIN_NAV_GRACE: Duration = Duration::from_millis(300);
