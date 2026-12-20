@@ -20,6 +20,7 @@ base64.workspace = true
 rand.workspace = true
 rand_distr.workspace = true
 fs2.workspace = true
+url = "2"
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true

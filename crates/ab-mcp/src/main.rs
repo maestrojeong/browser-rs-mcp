@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use ab_browser::{
-    Browser, ConsoleLog, DragRange, DragUntil, DragUntilRequest, ElementRef, LaunchOptions,
-    NetworkLog, Page, PointerAction, PointerLocation, PointerRequest, UntilMode,
+    Browser, ConsoleLog, DownloadInfo, DragRange, DragUntil, DragUntilRequest, ElementRef,
+    LaunchOptions, NetworkLog, Page, PointerAction, PointerLocation, PointerRequest, UntilMode,
 };
 use arc_swap::ArcSwap;
 use rmcp::handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters};
@@ -738,6 +738,55 @@ struct BatchArgs {
 
 fn default_bail() -> bool {
     true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ClipboardArgs {
+    page: String,
+    /// Text to write. Omit to read the current clipboard contents instead.
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GeoArgs {
+    page: String,
+    /// Clear a previously set override instead of setting one (ignores
+    /// latitude/longitude/accuracy).
+    #[serde(default)]
+    clear: bool,
+    #[serde(default)]
+    latitude: Option<f64>,
+    #[serde(default)]
+    longitude: Option<f64>,
+    /// Meters (default 100).
+    #[serde(default)]
+    accuracy: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DownloadArgs {
+    page: String,
+    /// Directory to save the download into; created if missing.
+    dir: String,
+    /// Element that starts the download when clicked.
+    #[serde(default, rename = "ref")]
+    ref_: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+    /// How long to wait for the download to finish (default 30000ms).
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct NetworkHarArgs {
+    page: String,
+    /// File path to write the HAR document to.
+    path: String,
+    /// Only include requests whose URL contains this substring.
+    #[serde(default)]
+    filter: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3101,6 +3150,106 @@ impl BrowserServer {
             }
         }
         Ok(ok(outputs.join("\n\n")))
+    }
+
+    /// Read or write the real OS clipboard.
+    #[tool(
+        description = "Read or write the real OS clipboard (writes when `text` is given, otherwise reads). Same OS-level access already used for trusted paste shortcuts \u{2014} not a page-visible mechanism, no new CDP domain."
+    )]
+    async fn browser_clipboard(
+        &self,
+        Parameters(a): Parameters<ClipboardArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let page = self.page_of(&a.page).await?;
+        match a.text {
+            Some(text) => {
+                page.clipboard_write(&text).await.map_err(fail)?;
+                Ok(ok(format!("wrote {} byte(s) to the clipboard", text.len())))
+            }
+            None => Ok(ok(page.clipboard_read().await.unwrap_or_default())),
+        }
+    }
+
+    /// Override or clear this page's reported geolocation.
+    #[tool(
+        description = "Override this page's reported geolocation (navigator.geolocation) and grant the permission for its current origin, so it resolves without a prompt. Pass clear=true to remove a previously set override. Server-side only (Emulation.setGeolocationOverride + Browser.grantPermissions); not a new stealth tell."
+    )]
+    async fn browser_geo(
+        &self,
+        Parameters(a): Parameters<GeoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let page = self.page_of(&a.page).await?;
+        if a.clear {
+            page.clear_geolocation().await.map_err(fail)?;
+            return Ok(ok(format!("cleared geolocation override on {}", a.page)));
+        }
+        let (Some(latitude), Some(longitude)) = (a.latitude, a.longitude) else {
+            return Err(fail("provide `latitude` and `longitude`, or `clear: true`"));
+        };
+        let accuracy = a.accuracy.unwrap_or(100.0);
+        page.set_geolocation(latitude, longitude, accuracy)
+            .await
+            .map_err(fail)?;
+        Ok(ok(format!(
+            "set geolocation on {} to ({latitude}, {longitude}), accuracy {accuracy}m",
+            a.page
+        )))
+    }
+
+    /// Click an element that starts a download, save it, and wait for it to finish.
+    #[tool(
+        description = "Click an element (ref or selector) that starts a download, save it into `dir`, and wait for it to finish (default 30000ms). Uses Chrome's own download manager (Browser.setDownloadBehavior), not a page-visible mechanism. Reports Chrome's suggested filename; check `dir` if the saved name differs because of a collision."
+    )]
+    async fn browser_download(
+        &self,
+        Parameters(a): Parameters<DownloadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        tokio::fs::create_dir_all(&a.dir).await.map_err(fail)?;
+        let backend = self.resolve(&a.page, &a.ref_, &a.selector).await?;
+        let page = self.page_of(&a.page).await?;
+        page.arm_downloads(&a.dir).await.map_err(fail)?;
+        let origin = page.element_ref_for_backend(backend).await.map_err(fail)?;
+        page.dispatch_pointer(&PointerRequest {
+            action: PointerAction::Click,
+            origin: PointerLocation::Element(origin),
+            destination: None,
+            delta_x: 0.0,
+            delta_y: 0.0,
+        })
+        .await
+        .map_err(fail)?;
+        let timeout_ms = a.timeout_ms.unwrap_or(30_000);
+        match page.wait_for_download(timeout_ms).await {
+            Some(DownloadInfo { suggested_filename, state }) if state == "completed" => Ok(ok(
+                format!("downloaded {suggested_filename:?} to {} ({state})", a.dir),
+            )),
+            Some(DownloadInfo { suggested_filename, state }) => Ok(ok(format!(
+                "download {suggested_filename:?} did not finish within {timeout_ms}ms (state: {state})"
+            ))),
+            None => Ok(ok(format!(
+                "no download started on {} within {timeout_ms}ms",
+                a.page
+            ))),
+        }
+    }
+
+    /// Export the page's network log as a HAR 1.2 file.
+    #[tool(
+        description = "Write the page's captured network requests to `path` as a HAR 1.2 document (the standard HTTP Archive format). Uses the same Network-domain log as browser_network_requests \u{2014} no new CDP domain."
+    )]
+    async fn browser_network_har(
+        &self,
+        Parameters(a): Parameters<NetworkHarArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let log = self
+            .netlog_of(&a.page)
+            .await
+            .ok_or_else(|| fail(format!("no network log for '{}'", a.page)))?;
+        let har = log.to_har(a.filter.as_deref());
+        let count = har["log"]["entries"].as_array().map(Vec::len).unwrap_or(0);
+        let body = serde_json::to_vec_pretty(&har).map_err(fail)?;
+        tokio::fs::write(&a.path, &body).await.map_err(fail)?;
+        Ok(ok(format!("wrote {count} entries to {}", a.path)))
     }
 
     /// Save the page as a PDF file; returns the path. (Headless mode only.)
