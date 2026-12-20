@@ -66,7 +66,7 @@ browser-rs --help
 To pin this release instead of following `latest`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/maestrojeong/browser-rs-mcp/main/install.sh | AB_VERSION=v0.3.1 sh
+curl -fsSL https://raw.githubusercontent.com/maestrojeong/browser-rs-mcp/main/install.sh | AB_VERSION=v1.0.0 sh
 ```
 
 **2. Run** — use stdio for a client that launches the server:
@@ -97,7 +97,9 @@ cargo install --git https://github.com/maestrojeong/browser-rs-mcp ab-mcp
 Set `AB_CHROME` if Chrome is not in a standard location.
 
 <details>
-<summary><strong>What's new (v0.1.14 - v0.3.1)</strong></summary>
+<summary><strong>What's new (v0.1.14 - v1.0.0)</strong></summary>
+
+**v1.0.0 — batch tool calls, and a shorter wait for subframes that don't matter.** Added `browser_batch`: run a list of `browser_*` tool calls in one MCP round trip (`{tool, arguments}` per step; `page` carries over from one step's arguments to the next when a later step omits it, including the id a `browser_navigate`/`browser_new_page` step just opened). The round trip itself, not the browser action inside it, is the dominant cost once a model is deciding each next step, so collapsing a chain like open -> act -> verify into one call is the single biggest lever on wall-clock time for a model-driven caller; `bail` (default true) stops the batch at the first failing step, each step's own output is returned in order, and a batch cannot call itself. Separately, `Page::settle()` used to wait up to 3s for *any* subframe that started loading after an action before considering the action done — on an ad-heavy page, an ad slot, tracking pixel, or recommendation widget reliably starts loading after nearly every click, so this turned ordinary interaction into a multi-second stall. That budget is now 400ms: a subframe still loading past it falls through to the existing short DOM-grace wait instead of blocking for the full load, and a main-frame navigation landing right behind the subframe is still caught by the existing `SUBFRAME_MAIN_NAV_GRACE` window. `browser_webauthn` also gained `remove=true`: it previously had no way to uninstall a page's virtual authenticator, so a mismatched re-install (different transport/user_verified/resident_key) just errored and the only way out was closing the page. `remove` uninstalls it via CDP `WebAuthn.removeVirtualAuthenticator` + `WebAuthn.disable` and returns the page to the native OS passkey dialog, so a different config can be installed right after. Four more tools round out this release: `browser_clipboard` (read/write the real OS clipboard — already used internally for trusted paste shortcuts, now exposed directly), `browser_geo` (override a page's geolocation via `Emulation.setGeolocationOverride` + a scoped `Browser.grantPermissions`, with `clear` to remove it), `browser_download` (click an element that starts a download, save it, and wait for it to finish via `Browser.setDownloadBehavior`), and `browser_network_har` (export the existing network log — now also capturing headers, mime type, and timing — as a HAR 1.2 file). All four reuse CDP domains already enabled elsewhere in this crate (Emulation, Network, Browser) or no CDP domain at all (the OS clipboard), so none of them add a new stealth-relevant surface.
 
 **v0.3.1 — native modal safety and non-Latin type-ahead.** On macOS, a left
 `mousePressed` landing on a collapsed, enabled, single-option `<select>`
@@ -474,11 +476,11 @@ allowlist and cannot override strict mode.
 
 ## Tools
 
-MCP implements 68 `browser_*` tools; strict mode advertises 67 by default:
+MCP implements 74 `browser_*` tools; strict mode advertises 73 by default (counts re-derived from a live `tools/list`, not grepped from source):
 
-**Navigation and inspection:** `browser_navigate` · `browser_new_page` · `browser_snapshot` · `browser_activate_page` · `browser_read` · `browser_get_visible_html` · `browser_get_visible_text` · `browser_find` · `browser_take_screenshot` · `browser_save_pdf` · `browser_pages` · `browser_tabs` · `browser_switch_page` · `browser_profile` · `browser_status`
+**Navigation and inspection:** `browser_navigate` · `browser_new_page` · `browser_snapshot` · `browser_activate_page` · `browser_read` · `browser_get_visible_html` · `browser_get_visible_text` · `browser_find` · `browser_take_screenshot` · `browser_save_pdf` · `browser_pages` · `browser_tabs` · `browser_switch_page` · `browser_profile` · `browser_status` · `browser_network_har`
 
-**Interaction:** `browser_click` · `browser_pointer` · `browser_wheel` · `browser_type` · `browser_cancel_typing` · `browser_press_key` · `browser_hover` · `browser_select_option` · `browser_fill_form` · `browser_drag` · `browser_file_upload` · `browser_navigate_back` · `browser_wait_for` · `browser_resize` · `browser_evaluate` · `browser_run_code_unsafe` · `browser_iframe_click` · `browser_iframe_hover` · `browser_iframe_type` · `browser_iframe_read` · `browser_close_page` · `browser_close`
+**Interaction:** `browser_click` · `browser_pointer` · `browser_wheel` · `browser_type` · `browser_cancel_typing` · `browser_press_key` · `browser_hover` · `browser_select_option` · `browser_fill_form` · `browser_batch` · `browser_drag` · `browser_file_upload` · `browser_download` · `browser_navigate_back` · `browser_wait_for` · `browser_resize` · `browser_geo` · `browser_clipboard` · `browser_evaluate` · `browser_run_code_unsafe` · `browser_iframe_click` · `browser_iframe_hover` · `browser_iframe_type` · `browser_iframe_read` · `browser_close_page` · `browser_close`
 
 Use `browser_activate_page({ "page": "p5" })` before automating a background
 tab whose site throttles lazy loading. It calls CDP `Target.activateTarget`,

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ab_cdp::{CdpClient, CdpEvent};
 use rand::thread_rng;
@@ -48,6 +48,22 @@ pub struct NetEntry {
     pub resource_type: String,
     pub status: Option<i64>,
     pub failed: bool,
+    pub status_text: Option<String>,
+    pub mime_type: Option<String>,
+    pub request_headers: Vec<(String, String)>,
+    pub response_headers: Vec<(String, String)>,
+    pub started_at: SystemTime,
+    pub finished_at: Option<SystemTime>,
+}
+
+fn headers_from(v: Option<&Value>) -> Vec<(String, String)> {
+    v.and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -130,6 +146,94 @@ impl NetworkLog {
         }
         v
     }
+
+    /// Render the log as a HAR 1.2 document (the standard HTTP Archive
+    /// interchange format most network-inspection tools import). Size and
+    /// timing fields CDP didn't give us use HAR's documented `-1` ("not
+    /// available") rather than a guess.
+    pub fn to_har(&self, filter: Option<&str>) -> Value {
+        let entries = self.recent(usize::MAX, filter);
+        let har_entries: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                let time_ms = e
+                    .finished_at
+                    .and_then(|f| f.duration_since(e.started_at).ok())
+                    .map(|d| d.as_secs_f64() * 1000.0)
+                    .unwrap_or(-1.0);
+                json!({
+                    "startedDateTime": iso8601(e.started_at),
+                    "time": time_ms,
+                    "request": {
+                        "method": e.method,
+                        "url": e.url,
+                        "httpVersion": "HTTP/1.1",
+                        "cookies": [],
+                        "headers": e.request_headers.iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(),
+                        "queryString": [],
+                        "headersSize": -1,
+                        "bodySize": -1,
+                    },
+                    "response": {
+                        "status": e.status.unwrap_or(0),
+                        "statusText": e.status_text.clone().unwrap_or_default(),
+                        "httpVersion": "HTTP/1.1",
+                        "cookies": [],
+                        "headers": e.response_headers.iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(),
+                        "content": {
+                            "size": -1,
+                            "mimeType": e.mime_type.clone().unwrap_or_default(),
+                        },
+                        "redirectURL": "",
+                        "headersSize": -1,
+                        "bodySize": -1,
+                    },
+                    "cache": {},
+                    "timings": { "send": 0, "wait": time_ms.max(0.0), "receive": 0 },
+                    "_resourceType": e.resource_type,
+                    "_failed": e.failed,
+                })
+            })
+            .collect();
+        json!({
+            "log": {
+                "version": "1.2",
+                "creator": { "name": "browser-rs", "version": env!("CARGO_PKG_VERSION") },
+                "entries": har_entries,
+            }
+        })
+    }
+}
+
+/// Format a `SystemTime` as the UTC ISO 8601 timestamp HAR's
+/// `startedDateTime` requires, without pulling in a date/time crate.
+/// Civil-date math is Howard Hinnant's well-known `civil_from_days`
+/// algorithm (proleptic Gregorian, valid for the full range we need).
+fn iso8601(t: SystemTime) -> String {
+    let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_millis = dur.as_millis();
+    let secs = (total_millis / 1000) as i64;
+    let millis = (total_millis % 1000) as u32;
+    let days = secs.div_euclid(86400);
+    let time_of_day = secs.rem_euclid(86400);
+    let (hour, minute, second) = (
+        time_of_day / 3600,
+        (time_of_day % 3600) / 60,
+        time_of_day % 60,
+    );
+
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 async fn next_event(
@@ -689,6 +793,7 @@ impl Browser {
             dialog: Arc::new(Mutex::new((true, None))),
             dialog_handler_started: Arc::new(AtomicBool::new(false)),
             routes: Arc::new(Mutex::new(RouteState::default())),
+            downloads: Arc::new(Mutex::new(DownloadState::default())),
             input_profile: self.input_profile,
             lifecycle: Arc::new(PageLifecycle {
                 cancel: CancellationToken::new(),
@@ -738,6 +843,21 @@ struct RouteMock {
     status: i64,
     body: String,
     content_type: String,
+}
+
+/// Outcome of a download tracked by `Page::wait_for_download`.
+#[derive(Debug, Clone)]
+pub struct DownloadInfo {
+    pub suggested_filename: String,
+    /// "inProgress", "completed", or "canceled" (Chrome's own states).
+    pub state: String,
+}
+
+#[derive(Default)]
+struct DownloadState {
+    handler_started: bool,
+    guid: Option<String>,
+    latest: Option<DownloadInfo>,
 }
 
 /// Per-page network-routing state (mock rules + whether the Fetch intercept
@@ -866,7 +986,18 @@ fn dialog_guard_auto_attach_params() -> Value {
 const DIALOG_GUARD_DEFER: Duration = Duration::from_millis(300);
 const DIALOG_GUARD_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SUBFRAME_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+// A subframe that starts loading after an action is very often an ad
+// slot, tracking pixel, or recommendation widget: it keeps "loading"
+// (lazy scripts, refreshing ad networks) long after anything the agent
+// cares about has already settled. Waiting the old 3s budget for it to
+// finish turned every action on an ad-heavy page into a multi-second
+// stall. Bound this to the same short window used elsewhere in this
+// file for "did something real happen" (see the phase-1 detection
+// window above) instead of a full load wait; a subframe that is still
+// loading past this falls through to `dom_grace()` below, and a main-
+// frame navigation landing right behind it is still caught by
+// `SUBFRAME_MAIN_NAV_GRACE`.
+const SUBFRAME_SETTLE_TIMEOUT: Duration = Duration::from_millis(400);
 /// After a watched subframe settles (or its wait times out), keep watching
 /// this long for a main-frame navigation that lands just behind it.
 const SUBFRAME_MAIN_NAV_GRACE: Duration = Duration::from_millis(300);
@@ -1129,6 +1260,8 @@ pub struct Page {
     dialog_handler_started: Arc<AtomicBool>,
     /// Network mock rules + intercept-loop state.
     routes: Arc<Mutex<RouteState>>,
+    /// Download tracking state armed by `arm_downloads`.
+    downloads: Arc<Mutex<DownloadState>>,
     /// Stable latent input characteristics shared by all actions on this page.
     input_profile: InputProfile,
     lifecycle: Arc<PageLifecycle>,
@@ -3677,6 +3810,25 @@ impl Page {
             .to_string())
     }
 
+    /// Remove a previously installed virtual authenticator and disable the
+    /// WebAuthn domain, so the page goes back to the native OS passkey
+    /// dialog path `webauthn_enable` was bypassing. There is no CDP
+    /// "reconfigure in place": the caller must remove the old one before
+    /// installing a differently configured one.
+    pub async fn webauthn_disable(&self, authenticator_id: &str) -> Result<()> {
+        self.client
+            .send_on(
+                &self.session_id,
+                "WebAuthn.removeVirtualAuthenticator",
+                json!({ "authenticatorId": authenticator_id }),
+            )
+            .await?;
+        self.client
+            .send_on(&self.session_id, "WebAuthn.disable", json!({}))
+            .await?;
+        Ok(())
+    }
+
     /// Navigate back one entry in the tab's history and wait for load.
     pub async fn go_back(&self) -> Result<()> {
         let hist = self
@@ -3819,6 +3971,12 @@ impl Page {
                                     .to_string(),
                                 status: None,
                                 failed: false,
+                                status_text: None,
+                                mime_type: None,
+                                request_headers: headers_from(req.get("headers")),
+                                response_headers: Vec::new(),
+                                started_at: SystemTime::now(),
+                                finished_at: None,
                             };
                             let mut st = l.state.lock().unwrap();
                             push_net_entry(&mut st, id, entry);
@@ -3826,14 +3984,37 @@ impl Page {
                     }
                     "Network.responseReceived" => {
                         if let Some(id) = rid {
-                            let status = p
-                                .get("response")
+                            let response = p.get("response");
+                            let status = response
                                 .and_then(|r| r.get("status"))
                                 .and_then(Value::as_i64);
+                            let status_text = response
+                                .and_then(|r| r.get("statusText"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let mime_type = response
+                                .and_then(|r| r.get("mimeType"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let response_headers =
+                                headers_from(response.and_then(|r| r.get("headers")));
                             let mut st = l.state.lock().unwrap();
                             if let Some(&idx) = st.index.get(id) {
                                 if let Some(e) = st.entries.get_mut(idx) {
                                     e.status = status;
+                                    e.status_text = status_text;
+                                    e.mime_type = mime_type;
+                                    e.response_headers = response_headers;
+                                }
+                            }
+                        }
+                    }
+                    "Network.loadingFinished" => {
+                        if let Some(id) = rid {
+                            let mut st = l.state.lock().unwrap();
+                            if let Some(&idx) = st.index.get(id) {
+                                if let Some(e) = st.entries.get_mut(idx) {
+                                    e.finished_at = Some(SystemTime::now());
                                 }
                             }
                         }
@@ -3844,6 +4025,7 @@ impl Page {
                             if let Some(&idx) = st.index.get(id) {
                                 if let Some(e) = st.entries.get_mut(idx) {
                                     e.failed = true;
+                                    e.finished_at = Some(SystemTime::now());
                                 }
                             }
                         }
@@ -4099,6 +4281,170 @@ impl Page {
     }
 
     /// Current document title.
+    /// Arm Chrome's download manager to save this page's downloads into
+    /// `dir` and start tracking them for `wait_for_download`.
+    /// `Browser.setDownloadBehavior` is server-side only, so arming it
+    /// carries no page-visible tell. Safe to call again with a new `dir`;
+    /// it just re-arms and clears the last tracked download.
+    pub async fn arm_downloads(&self, dir: &str) -> Result<()> {
+        self.client
+            .send(
+                "Browser.setDownloadBehavior",
+                json!({ "behavior": "allow", "downloadPath": dir, "eventsEnabled": true }),
+            )
+            .await?;
+        let already_watching = {
+            let mut st = self.downloads.lock().unwrap();
+            let was = st.handler_started;
+            st.handler_started = true;
+            st.guid = None;
+            st.latest = None;
+            was
+        };
+        if already_watching {
+            return Ok(());
+        }
+        let mut rx = self.client.events();
+        let state = self.downloads.clone();
+        let target_id = self.target_id.clone();
+        let cancel = self.lifecycle.cancel.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = next_event(&mut rx, &cancel).await {
+                let p = &ev.params;
+                match ev.method.as_str() {
+                    // Global stream (no session_id): Browser.downloadWillBegin
+                    // does carry frameId, so a download kicked off by another
+                    // page sharing this browser is filtered out right here.
+                    "Browser.downloadWillBegin" => {
+                        if p.get("frameId").and_then(Value::as_str) == Some(target_id.as_str()) {
+                            let guid = p
+                                .get("guid")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let filename = p
+                                .get("suggestedFilename")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let mut st = state.lock().unwrap();
+                            st.guid = Some(guid);
+                            st.latest = Some(DownloadInfo {
+                                suggested_filename: filename,
+                                state: "inProgress".to_string(),
+                            });
+                        }
+                    }
+                    // downloadProgress carries no frameId, only guid: correlate
+                    // against the one downloadWillBegin already matched to us.
+                    "Browser.downloadProgress" => {
+                        let guid = p.get("guid").and_then(Value::as_str);
+                        let new_state = p
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let mut st = state.lock().unwrap();
+                        if st.guid.as_deref() == guid {
+                            if let Some(info) = st.latest.as_mut() {
+                                info.state = new_state;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Wait (bounded by `timeout_ms`) for the download armed by
+    /// `arm_downloads` to finish. Returns the last known state (possibly
+    /// still "inProgress") on timeout, or `None` if nothing started on
+    /// this page's main frame at all.
+    pub async fn wait_for_download(&self, timeout_ms: u64) -> Option<DownloadInfo> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            {
+                let st = self.downloads.lock().unwrap();
+                if let Some(info) = &st.latest {
+                    if info.state != "inProgress" {
+                        return Some(info.clone());
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let st = self.downloads.lock().unwrap();
+                return st.latest.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    /// Read the real OS clipboard (not the page's `navigator.clipboard`,
+    /// which a site can intercept). Same mechanism already used to paste
+    /// trusted keyboard shortcuts, so no new CDP domain and nothing
+    /// page-visible.
+    pub async fn clipboard_read(&self) -> Option<String> {
+        read_system_clipboard().await
+    }
+
+    /// Write to the real OS clipboard (not the page's `navigator.clipboard`).
+    pub async fn clipboard_write(&self, text: &str) -> Result<()> {
+        write_system_clipboard(text).await
+    }
+
+    /// Override this page's reported geolocation and grant the
+    /// `geolocation` permission for its current origin, so
+    /// `navigator.geolocation` resolves the override instead of hanging
+    /// on an unanswered permission prompt. Both CDP calls are server-side
+    /// only: the resulting position/permission state looks exactly like a
+    /// real user who granted location access, so this carries no new
+    /// page-observable tell beyond the position value itself.
+    pub async fn set_geolocation(
+        &self,
+        latitude: f64,
+        longitude: f64,
+        accuracy: f64,
+    ) -> Result<()> {
+        let origin = self.url().await.ok().and_then(|u| {
+            url::Url::parse(&u)
+                .ok()
+                .map(|parsed| parsed.origin().ascii_serialization())
+        });
+        let mut grant_params = json!({ "permissions": ["geolocation"] });
+        if let (Some(origin), Some(obj)) = (origin, grant_params.as_object_mut()) {
+            obj.insert("origin".to_string(), Value::String(origin));
+        }
+        self.client
+            .send("Browser.grantPermissions", grant_params)
+            .await?;
+        self.client
+            .send_on(
+                &self.session_id,
+                "Emulation.setGeolocationOverride",
+                json!({ "latitude": latitude, "longitude": longitude, "accuracy": accuracy }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Remove a geolocation override installed by `set_geolocation` and
+    /// reset granted permissions, restoring native behavior.
+    pub async fn clear_geolocation(&self) -> Result<()> {
+        self.client
+            .send_on(
+                &self.session_id,
+                "Emulation.clearGeolocationOverride",
+                json!({}),
+            )
+            .await?;
+        self.client
+            .send("Browser.resetPermissions", json!({}))
+            .await?;
+        Ok(())
+    }
+
     pub async fn title(&self) -> Result<String> {
         Ok(self
             .evaluate("document.title")
@@ -5034,8 +5380,8 @@ mod tests {
     use super::{
         activation_verified, ax_hit_has_backend_ancestor, build_frame_element_js,
         collect_piercing_query_roots, drag_step_probability, fitts_duration_ms, frame_action_call,
-        minimum_jerk, movement_step_count, parse_key_combo, paste_probability, push_capped,
-        push_net_entry, require_frame_chain, resolve_frame_id, shortcut_command,
+        iso8601, minimum_jerk, movement_step_count, parse_key_combo, paste_probability,
+        push_capped, push_net_entry, require_frame_chain, resolve_frame_id, shortcut_command,
         should_paste_text_for_draw, split_frame_chain, type_ahead_key, us_qwerty_key, FrameAction,
         KeyCombo, KeyModifier, NetEntry, NetState, PageLifecycle, ReadMode, LOG_CAP,
     };
@@ -5665,6 +6011,12 @@ mod tests {
                 resource_type: "fetch".into(),
                 status: None,
                 failed: false,
+                status_text: None,
+                mime_type: None,
+                request_headers: Vec::new(),
+                response_headers: Vec::new(),
+                started_at: std::time::SystemTime::now(),
+                finished_at: None,
             };
             push_net_entry(&mut st, &format!("req-{i}"), entry);
         }
@@ -5685,5 +6037,18 @@ mod tests {
             st.entries[idx].url,
             format!("https://example.test/{}", LOG_CAP + 499)
         );
+    }
+
+    #[test]
+    fn iso8601_formats_a_known_instant() {
+        // 2024-01-02T03:04:05.678Z, verified independently (1704164645 is
+        // 2024-01-02T03:04:05Z; UNIX_EPOCH-based so no local-timezone drift).
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1704164645678);
+        assert_eq!(iso8601(t), "2024-01-02T03:04:05.678Z");
+    }
+
+    #[test]
+    fn iso8601_formats_the_epoch() {
+        assert_eq!(iso8601(std::time::UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
     }
 }

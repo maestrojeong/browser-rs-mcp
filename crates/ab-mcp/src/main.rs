@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use ab_browser::{
-    Browser, ConsoleLog, DragRange, DragUntil, DragUntilRequest, ElementRef, LaunchOptions,
-    NetworkLog, Page, PointerAction, PointerLocation, PointerRequest, UntilMode,
+    Browser, ConsoleLog, DownloadInfo, DragRange, DragUntil, DragUntilRequest, ElementRef,
+    LaunchOptions, NetworkLog, Page, PointerAction, PointerLocation, PointerRequest, UntilMode,
 };
 use arc_swap::ArcSwap;
 use rmcp::handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters};
@@ -624,6 +624,13 @@ struct WebAuthnArgs {
     /// Support resident keys / discoverable credentials (default true).
     #[serde(default)]
     resident_key: Option<bool>,
+    /// Remove the page's installed virtual authenticator instead of
+    /// installing one (ignores transport/user_verified/resident_key).
+    /// The page goes back to the native OS passkey dialog. Required
+    /// before installing a differently configured authenticator on the
+    /// same page.
+    #[serde(default)]
+    remove: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -704,6 +711,82 @@ struct FillFormArgs {
     page: String,
     /// Fields to fill: each { ref, value }. Existing content is replaced.
     fields: Vec<FormField>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct BatchStep {
+    /// Tool name to call, e.g. "browser_click". Must be a browser_* tool;
+    /// `browser_batch` itself is rejected to avoid unbounded recursion.
+    tool: String,
+    /// Arguments for this step, matching that tool's own input schema.
+    /// `page` carries over from the previous step's arguments when a later
+    /// step omits it, so a chain of actions on the same page doesn't have to
+    /// repeat the page id every time.
+    #[serde(default)]
+    arguments: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct BatchArgs {
+    /// Steps to run in order, each one a full browser_* tool call.
+    steps: Vec<BatchStep>,
+    /// Stop at the first failing step (default true). When false, failed
+    /// steps are reported inline and the remaining steps still run.
+    #[serde(default = "default_bail")]
+    bail: bool,
+}
+
+fn default_bail() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ClipboardArgs {
+    page: String,
+    /// Text to write. Omit to read the current clipboard contents instead.
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GeoArgs {
+    page: String,
+    /// Clear a previously set override instead of setting one (ignores
+    /// latitude/longitude/accuracy).
+    #[serde(default)]
+    clear: bool,
+    #[serde(default)]
+    latitude: Option<f64>,
+    #[serde(default)]
+    longitude: Option<f64>,
+    /// Meters (default 100).
+    #[serde(default)]
+    accuracy: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DownloadArgs {
+    page: String,
+    /// Directory to save the download into; created if missing.
+    dir: String,
+    /// Element that starts the download when clicked.
+    #[serde(default, rename = "ref")]
+    ref_: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+    /// How long to wait for the download to finish (default 30000ms).
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct NetworkHarArgs {
+    page: String,
+    /// File path to write the HAR document to.
+    path: String,
+    /// Only include requests whose URL contains this substring.
+    #[serde(default)]
+    filter: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -950,6 +1033,24 @@ async fn make_browser() -> ab_browser::Result<Browser> {
         ..Default::default()
     })
     .await
+}
+
+/// First-line "page <id>" convention used by browser_navigate/browser_new_page
+/// output: pull the id back out so `browser_batch` can carry it into the next
+/// untagged step without the caller having to round-trip it itself.
+fn leading_page_id(text: &str) -> Option<&str> {
+    text.lines().next()?.strip_prefix("page ")
+}
+
+/// Flatten a tool result's text content blocks for re-display inside a
+/// `browser_batch` step report.
+fn result_text(result: &CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn ok(s: impl Into<String>) -> CallToolResult {
@@ -2800,7 +2901,7 @@ impl BrowserServer {
 
     /// Install a virtual authenticator so WebAuthn/passkey prompts don't block.
     #[tool(
-        description = "Install a CDP virtual authenticator on the page so WebAuthn/passkey prompts resolve programmatically instead of blocking on the native OS passkey dialog. With no registered credential, navigator.credentials.get() fails fast so the site falls back to another method (e.g. password). Call BEFORE a passkey challenge appears."
+        description = "Install a CDP virtual authenticator on the page so WebAuthn/passkey prompts resolve programmatically instead of blocking on the native OS passkey dialog. With no registered credential, navigator.credentials.get() fails fast so the site falls back to another method (e.g. password). Call BEFORE a passkey challenge appears. Set remove=true to uninstall the page's authenticator and go back to the native dialog; do this before installing a differently configured one on the same page."
     )]
     async fn browser_webauthn(
         &self,
@@ -2815,6 +2916,22 @@ impl BrowserServer {
                 .ok_or_else(|| fail(format!("unknown page or owner '{}'", a.page)))?;
             (entry.page.clone(), entry.webauthn_authenticator.clone())
         };
+        if a.remove {
+            let Some((id, _)) = existing else {
+                return Ok(ok(format!(
+                    "no virtual authenticator installed on {}",
+                    a.page
+                )));
+            };
+            page.webauthn_disable(&id).await.map_err(fail)?;
+            if let Some(entry) = self.state.lock().await.pages.get_mut(&page_id) {
+                entry.webauthn_authenticator = None;
+            }
+            return Ok(ok(format!(
+                "removed virtual authenticator on {}; passkey prompts go back to the native OS dialog",
+                a.page
+            )));
+        }
         let requested = WebAuthnConfig {
             transport: a.transport.unwrap_or_else(|| "internal".into()),
             user_verified: a.user_verified.unwrap_or(true),
@@ -2956,6 +3073,183 @@ impl BrowserServer {
             "filled {done} field(s) on {}\n\n{}",
             a.page, diff
         )))
+    }
+
+    /// Run several browser_* tool calls in one MCP round trip. Each call back
+    /// to the caller after a single action costs far more than the action
+    /// itself once a model is deciding the next step, so collapsing a whole
+    /// chain (open -> act -> verify) into one tool call is the single biggest
+    /// lever on wall-clock time for a model-driven caller.
+    #[tool(
+        description = "Run multiple browser_* tool calls in sequence, in one MCP round trip. Each step is {tool, arguments} using that tool's own input schema; `page` carries over from the previous step's arguments when a later step omits it. Stops at the first error unless bail=false (default true). Returns each step's own output, in order. browser_batch cannot call itself."
+    )]
+    async fn browser_batch(
+        &self,
+        Parameters(a): Parameters<BatchArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        if a.steps.is_empty() {
+            return Err(McpError::invalid_params(
+                "browser_batch needs at least one step",
+                None,
+            ));
+        }
+        let mut outputs: Vec<String> = Vec::with_capacity(a.steps.len());
+        let mut carried_page: Option<serde_json::Value> = None;
+        for (i, step) in a.steps.into_iter().enumerate() {
+            if step.tool == "browser_batch" {
+                outputs.push(format!(
+                    "[{i}] browser_batch: error: a batch cannot call itself"
+                ));
+                if a.bail {
+                    return Ok(ok(outputs.join("\n\n")));
+                }
+                continue;
+            }
+            let mut arguments = step.arguments.unwrap_or_default();
+            if !arguments.contains_key("page") {
+                if let Some(page) = carried_page.clone() {
+                    arguments.insert("page".to_string(), page);
+                }
+            }
+            if let Some(page) = arguments.get("page").cloned() {
+                carried_page = Some(page);
+            }
+            let request = CallToolRequestParams::new(step.tool.clone()).with_arguments(arguments);
+            // Re-enter the full dispatch path (owner scoping, secret-broker
+            // transform/redaction, output masking, tool allowlist) rather than
+            // the bare tool router, so a batched step is indistinguishable
+            // from the same call made directly.
+            match rmcp::ServerHandler::call_tool(self, request, context.clone()).await {
+                Ok(result) => {
+                    let text = result_text(&result);
+                    if result.is_error == Some(true) {
+                        outputs.push(format!("[{i}] {}: error\n{text}", step.tool));
+                        if a.bail {
+                            return Ok(ok(outputs.join("\n\n")));
+                        }
+                    } else {
+                        // Tools that open a page (navigate, new_page) only
+                        // report the id they assigned in their own output
+                        // text ("page p3\n..."), never back through the
+                        // input arguments. Prefer that over whatever `page`
+                        // the step was called with, so the next untagged
+                        // step lands on the page this one just produced.
+                        if let Some(id) = leading_page_id(&text) {
+                            carried_page = Some(serde_json::Value::String(id.to_string()));
+                        }
+                        outputs.push(format!("[{i}] {}:\n{text}", step.tool));
+                    }
+                }
+                Err(err) => {
+                    outputs.push(format!("[{i}] {}: error: {err}", step.tool));
+                    if a.bail {
+                        return Ok(ok(outputs.join("\n\n")));
+                    }
+                }
+            }
+        }
+        Ok(ok(outputs.join("\n\n")))
+    }
+
+    /// Read or write the real OS clipboard.
+    #[tool(
+        description = "Read or write the real OS clipboard (writes when `text` is given, otherwise reads). Same OS-level access already used for trusted paste shortcuts \u{2014} not a page-visible mechanism, no new CDP domain."
+    )]
+    async fn browser_clipboard(
+        &self,
+        Parameters(a): Parameters<ClipboardArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let page = self.page_of(&a.page).await?;
+        match a.text {
+            Some(text) => {
+                page.clipboard_write(&text).await.map_err(fail)?;
+                Ok(ok(format!("wrote {} byte(s) to the clipboard", text.len())))
+            }
+            None => Ok(ok(page.clipboard_read().await.unwrap_or_default())),
+        }
+    }
+
+    /// Override or clear this page's reported geolocation.
+    #[tool(
+        description = "Override this page's reported geolocation (navigator.geolocation) and grant the permission for its current origin, so it resolves without a prompt. Pass clear=true to remove a previously set override. Server-side only (Emulation.setGeolocationOverride + Browser.grantPermissions); not a new stealth tell."
+    )]
+    async fn browser_geo(
+        &self,
+        Parameters(a): Parameters<GeoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let page = self.page_of(&a.page).await?;
+        if a.clear {
+            page.clear_geolocation().await.map_err(fail)?;
+            return Ok(ok(format!("cleared geolocation override on {}", a.page)));
+        }
+        let (Some(latitude), Some(longitude)) = (a.latitude, a.longitude) else {
+            return Err(fail("provide `latitude` and `longitude`, or `clear: true`"));
+        };
+        let accuracy = a.accuracy.unwrap_or(100.0);
+        page.set_geolocation(latitude, longitude, accuracy)
+            .await
+            .map_err(fail)?;
+        Ok(ok(format!(
+            "set geolocation on {} to ({latitude}, {longitude}), accuracy {accuracy}m",
+            a.page
+        )))
+    }
+
+    /// Click an element that starts a download, save it, and wait for it to finish.
+    #[tool(
+        description = "Click an element (ref or selector) that starts a download, save it into `dir`, and wait for it to finish (default 30000ms). Uses Chrome's own download manager (Browser.setDownloadBehavior), not a page-visible mechanism. Reports Chrome's suggested filename; check `dir` if the saved name differs because of a collision."
+    )]
+    async fn browser_download(
+        &self,
+        Parameters(a): Parameters<DownloadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        tokio::fs::create_dir_all(&a.dir).await.map_err(fail)?;
+        let backend = self.resolve(&a.page, &a.ref_, &a.selector).await?;
+        let page = self.page_of(&a.page).await?;
+        page.arm_downloads(&a.dir).await.map_err(fail)?;
+        let origin = page.element_ref_for_backend(backend).await.map_err(fail)?;
+        page.dispatch_pointer(&PointerRequest {
+            action: PointerAction::Click,
+            origin: PointerLocation::Element(origin),
+            destination: None,
+            delta_x: 0.0,
+            delta_y: 0.0,
+        })
+        .await
+        .map_err(fail)?;
+        let timeout_ms = a.timeout_ms.unwrap_or(30_000);
+        match page.wait_for_download(timeout_ms).await {
+            Some(DownloadInfo { suggested_filename, state }) if state == "completed" => Ok(ok(
+                format!("downloaded {suggested_filename:?} to {} ({state})", a.dir),
+            )),
+            Some(DownloadInfo { suggested_filename, state }) => Ok(ok(format!(
+                "download {suggested_filename:?} did not finish within {timeout_ms}ms (state: {state})"
+            ))),
+            None => Ok(ok(format!(
+                "no download started on {} within {timeout_ms}ms",
+                a.page
+            ))),
+        }
+    }
+
+    /// Export the page's network log as a HAR 1.2 file.
+    #[tool(
+        description = "Write the page's captured network requests to `path` as a HAR 1.2 document (the standard HTTP Archive format). Uses the same Network-domain log as browser_network_requests \u{2014} no new CDP domain."
+    )]
+    async fn browser_network_har(
+        &self,
+        Parameters(a): Parameters<NetworkHarArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let log = self
+            .netlog_of(&a.page)
+            .await
+            .ok_or_else(|| fail(format!("no network log for '{}'", a.page)))?;
+        let har = log.to_har(a.filter.as_deref());
+        let count = har["log"]["entries"].as_array().map(Vec::len).unwrap_or(0);
+        let body = serde_json::to_vec_pretty(&har).map_err(fail)?;
+        tokio::fs::write(&a.path, &body).await.map_err(fail)?;
+        Ok(ok(format!("wrote {count} entries to {}", a.path)))
     }
 
     /// Save the page as a PDF file; returns the path. (Headless mode only.)
