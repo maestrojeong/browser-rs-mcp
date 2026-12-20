@@ -3688,6 +3688,25 @@ impl Page {
             .to_string())
     }
 
+    /// Remove a previously installed virtual authenticator and disable the
+    /// WebAuthn domain, so the page goes back to the native OS passkey
+    /// dialog path `webauthn_enable` was bypassing. There is no CDP
+    /// "reconfigure in place": the caller must remove the old one before
+    /// installing a differently configured one.
+    pub async fn webauthn_disable(&self, authenticator_id: &str) -> Result<()> {
+        self.client
+            .send_on(
+                &self.session_id,
+                "WebAuthn.removeVirtualAuthenticator",
+                json!({ "authenticatorId": authenticator_id }),
+            )
+            .await?;
+        self.client
+            .send_on(&self.session_id, "WebAuthn.disable", json!({}))
+            .await?;
+        Ok(())
+    }
+
     /// Navigate back one entry in the tab's history and wait for load.
     pub async fn go_back(&self) -> Result<()> {
         let hist = self

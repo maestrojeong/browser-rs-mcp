@@ -624,6 +624,13 @@ struct WebAuthnArgs {
     /// Support resident keys / discoverable credentials (default true).
     #[serde(default)]
     resident_key: Option<bool>,
+    /// Remove the page's installed virtual authenticator instead of
+    /// installing one (ignores transport/user_verified/resident_key).
+    /// The page goes back to the native OS passkey dialog. Required
+    /// before installing a differently configured authenticator on the
+    /// same page.
+    #[serde(default)]
+    remove: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2845,7 +2852,7 @@ impl BrowserServer {
 
     /// Install a virtual authenticator so WebAuthn/passkey prompts don't block.
     #[tool(
-        description = "Install a CDP virtual authenticator on the page so WebAuthn/passkey prompts resolve programmatically instead of blocking on the native OS passkey dialog. With no registered credential, navigator.credentials.get() fails fast so the site falls back to another method (e.g. password). Call BEFORE a passkey challenge appears."
+        description = "Install a CDP virtual authenticator on the page so WebAuthn/passkey prompts resolve programmatically instead of blocking on the native OS passkey dialog. With no registered credential, navigator.credentials.get() fails fast so the site falls back to another method (e.g. password). Call BEFORE a passkey challenge appears. Set remove=true to uninstall the page's authenticator and go back to the native dialog; do this before installing a differently configured one on the same page."
     )]
     async fn browser_webauthn(
         &self,
@@ -2860,6 +2867,22 @@ impl BrowserServer {
                 .ok_or_else(|| fail(format!("unknown page or owner '{}'", a.page)))?;
             (entry.page.clone(), entry.webauthn_authenticator.clone())
         };
+        if a.remove {
+            let Some((id, _)) = existing else {
+                return Ok(ok(format!(
+                    "no virtual authenticator installed on {}",
+                    a.page
+                )));
+            };
+            page.webauthn_disable(&id).await.map_err(fail)?;
+            if let Some(entry) = self.state.lock().await.pages.get_mut(&page_id) {
+                entry.webauthn_authenticator = None;
+            }
+            return Ok(ok(format!(
+                "removed virtual authenticator on {}; passkey prompts go back to the native OS dialog",
+                a.page
+            )));
+        }
         let requested = WebAuthnConfig {
             transport: a.transport.unwrap_or_else(|| "internal".into()),
             user_verified: a.user_verified.unwrap_or(true),
