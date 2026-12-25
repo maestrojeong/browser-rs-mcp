@@ -165,15 +165,28 @@ pub struct CdpClient {
     inner: Arc<Inner>,
 }
 
+/// Chrome answers with a single websocket frame, and heavy pages (accessibility
+/// trees, screenshots) exceed tungstenite's 16 MiB frame default, which drops the
+/// whole connection. The peer is the local Chrome we launched, so allow more.
+fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(256 << 20),
+        max_frame_size: Some(256 << 20),
+        ..Default::default()
+    }
+}
+
 impl CdpClient {
     /// Connect to a CDP WebSocket debugger URL (ws://host:port/devtools/browser/<id>).
     pub async fn connect(ws_url: &str) -> Result<Self> {
         const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-        let (ws, _resp) =
-            tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(ws_url))
-                .await
-                .map_err(|_| CdpError::Connect(format!("timed out after {CONNECT_TIMEOUT:?}")))?
-                .map_err(|e| CdpError::Connect(e.to_string()))?;
+        let (ws, _resp) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(ws_url, Some(ws_config()), false),
+        )
+        .await
+        .map_err(|_| CdpError::Connect(format!("timed out after {CONNECT_TIMEOUT:?}")))?
+        .map_err(|e| CdpError::Connect(e.to_string()))?;
         let (sink, mut stream) = ws.split();
         let (events_tx, _) = broadcast::channel(4096);
 
@@ -509,6 +522,34 @@ async fn dispatch(inner: &Arc<Inner>, txt: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn accepts_a_reply_larger_than_tungstenites_default_frame_limit() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let request = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+            let reply = serde_json::json!({
+                "id": request["id"],
+                "result": { "data": "x".repeat(17 << 20) },
+            });
+            ws.send(Message::text(reply.to_string())).await.unwrap();
+            ws.next().await;
+        });
+
+        let client = super::CdpClient::connect(&url).await.unwrap();
+        let result = client
+            .send("Test.big", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["data"].as_str().unwrap().len(), 17 << 20);
+    }
+
     use super::*;
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
