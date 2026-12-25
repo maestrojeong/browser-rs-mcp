@@ -4195,473 +4195,6 @@ Options:\n\
 \n\
 Env equivalents: AB_HTTP, AB_HTTP_CAPABILITY, AB_PROFILE, AB_HEADLESS, AB_NO_STEALTH, AB_CONNECT, AB_CHROME, AB_ALLOW_DETECTABLE_TOOLS.\nLogging: AB_LOG_FILE=<path> appends logs to a file instead of stderr; RUST_LOG sets the filter.\n";
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        arm_dialog_handler_on_import, bind_address_is_loopback, constant_time_secret_eq,
-        enforce_scoped_owner, enrich_browser_error, fail, force_scoped_owner_argument,
-        initiate_shutdown, parse_allowed_tools, parse_cli_from, parse_connect_port,
-        release_owner_claim, snapshot_diff, truncate_text, validate_wheel_input,
-        webdriver_value_is_human, BrowserServer, IframeTypeArgs, SseSessions, State, TypeArgs,
-        WebAuthnConfig, DEFAULT_MAX_OUTPUT_LIMIT, HEALTH_DRAINING, HEALTH_LAUNCHING, REQUEST_OWNER,
-    };
-    use rmcp::model::CallToolRequestParams;
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use tokio::sync::Mutex;
-    use tokio_util::sync::CancellationToken;
-
-    #[test]
-    fn imported_tabs_are_not_armed_under_ab_connect() {
-        assert!(arm_dialog_handler_on_import(false));
-        assert!(!arm_dialog_handler_on_import(true));
-    }
-
-    #[test]
-    fn capability_comparison_requires_an_exact_match() {
-        assert!(constant_time_secret_eq("한국어-token", "한국어-token"));
-        assert!(!constant_time_secret_eq("한국어-token", "other-token"));
-        assert!(!constant_time_secret_eq("short", "longer"));
-    }
-
-    #[test]
-    fn snapshot_diff_ignores_snapshot_scoped_ref_churn() {
-        let old = "button \"Save\" [ref=e1_1]\nStaticText \"Ready\"\n";
-        let new = "button \"Save\" [ref=e2_1]\nStaticText \"Ready\"\n";
-        assert_eq!(snapshot_diff(old, new), "(no visible change)");
-    }
-
-    #[test]
-    fn requested_output_limit_cannot_exceed_the_absolute_ceiling() {
-        // A caller requesting `usize::MAX` (or anything above the ceiling)
-        // must not force an unbounded allocation/response: the effective
-        // limit is capped, and oversized input is still truncated.
-        let oversized: String = "a".repeat(DEFAULT_MAX_OUTPUT_LIMIT + 10);
-        let truncated = truncate_text(oversized, usize::MAX);
-        assert!(truncated.len() <= DEFAULT_MAX_OUTPUT_LIMIT + "\n… (truncated)".len());
-        assert!(truncated.ends_with("\n… (truncated)"));
-    }
-
-    #[test]
-    fn text_truncation_respects_utf8_boundaries() {
-        assert_eq!(truncate_text("abcdef".into(), 3), "abc\n… (truncated)");
-        assert_eq!(truncate_text("한abcd".into(), 4), "한a\n… (truncated)");
-        assert_eq!(truncate_text("한글".into(), usize::MAX), "한글");
-    }
-
-    #[tokio::test]
-    async fn owner_mutations_are_pinned_to_the_request_scope() {
-        REQUEST_OWNER
-            .scope(Some("한국어-owner".to_string()), async {
-                assert!(enforce_scoped_owner("한국어-owner", "release").is_ok());
-                assert!(enforce_scoped_owner("other-owner", "release").is_err());
-            })
-            .await;
-    }
-
-    /// Loss is tracked per owner because a shared Chrome holds pages for
-    /// several owners at once. A single global flag is consumed by whichever
-    /// owner recovers first, after which every other owner is told it passed
-    /// a bad page id — the opposite of what happened to it.
-    #[tokio::test]
-    async fn each_owner_recovers_its_own_loss() {
-        let mut state = State::default();
-        state.page_owners.insert("p1".into(), "owner-a".into());
-        state.page_owners.insert("p2".into(), "owner-b".into());
-        state.lost_owners.insert("owner-a".into());
-        state.lost_owners.insert("owner-b".into());
-
-        // A recovers: only A's tombstone is consumed.
-        state.lost_owners.remove("owner-a");
-
-        REQUEST_OWNER
-            .scope(Some("owner-a".to_string()), async {
-                assert!(
-                    !BrowserServer::caller_lost_pages(&state),
-                    "owner-a already reopened a page"
-                );
-            })
-            .await;
-        REQUEST_OWNER
-            .scope(Some("owner-b".to_string()), async {
-                assert!(
-                    BrowserServer::caller_lost_pages(&state),
-                    "owner-b still lost its pages and must be told so"
-                );
-                let msg = BrowserServer::unresolved_page_error(&state, "p2").to_string();
-                assert!(
-                    msg.contains("browser was lost"),
-                    "owner-b deserves the recovery hint, got: {msg}"
-                );
-            })
-            .await;
-    }
-
-    /// The reap must record who lost something before it clears the maps,
-    /// otherwise the owners are unknowable a moment later.
-    #[test]
-    fn reaping_is_a_no_op_without_a_browser() {
-        let mut state = State::default();
-        assert!(!BrowserServer::reap_dead_browser(&mut state));
-        assert!(state.lost_owners.is_empty());
-    }
-
-    #[tokio::test]
-    async fn lost_marker_explains_stale_page_ids() {
-        let mut state = State::default();
-        REQUEST_OWNER
-            .scope(Some("owner-a".to_string()), async {
-                let normal = BrowserServer::unresolved_page_error(&state, "p1").to_string();
-                assert!(
-                    normal.contains("unknown page or owner"),
-                    "expected the generic message, got: {normal}"
-                );
-            })
-            .await;
-
-        state.lost_owners.insert("owner-a".into());
-        REQUEST_OWNER
-            .scope(Some("owner-a".to_string()), async {
-                let lost = BrowserServer::unresolved_page_error(&state, "p1").to_string();
-                assert!(
-                    lost.contains("browser was lost") && lost.contains("browser_navigate"),
-                    "expected the recovery hint, got: {lost}"
-                );
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn scoped_page_resolution_blocks_other_owners_for_activation_and_wheel() {
-        let mut state = State::default();
-        state.owners.insert("owner-a".into(), "p1".into());
-        state.owners.insert("owner-b".into(), "p2".into());
-        state.page_owners.insert("p1".into(), "owner-a".into());
-        state.page_owners.insert("p2".into(), "owner-b".into());
-
-        REQUEST_OWNER
-            .scope(Some("owner-a".to_string()), async {
-                assert_eq!(
-                    BrowserServer::resolve_page_id(&state, "owner-a"),
-                    Some("p1".into())
-                );
-                assert_eq!(
-                    BrowserServer::resolve_page_id(&state, "p1"),
-                    Some("p1".into())
-                );
-                assert_eq!(BrowserServer::resolve_page_id(&state, "owner-b"), None);
-                assert_eq!(BrowserServer::resolve_page_id(&state, "p2"), None);
-            })
-            .await;
-    }
-
-    #[test]
-    fn scoped_release_preserves_durable_page_ownership() {
-        let mut state = State::default();
-        state.owners.insert("owner-a".into(), "p1".into());
-        state.page_owners.insert("p1".into(), "owner-a".into());
-
-        assert_eq!(
-            release_owner_claim(&mut state, "owner-a", true),
-            Some("p1".into())
-        );
-        assert!(!state.owners.contains_key("owner-a"));
-        assert_eq!(
-            state.page_owners.get("p1").map(String::as_str),
-            Some("owner-a")
-        );
-    }
-
-    #[test]
-    fn configured_empty_allowlist_denies_every_tool() {
-        assert!(parse_allowed_tools(None).is_none());
-        assert_eq!(
-            parse_allowed_tools(Some(" , ".into())),
-            Some(Default::default())
-        );
-        assert_eq!(
-            parse_allowed_tools(Some("browser_pages, browser_pages, browser_close".into()))
-                .unwrap()
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn strict_mode_hides_observable_console_diagnostics_only() {
-        let mut server = BrowserServer::new();
-        server.allow_detectable_tools = false;
-        assert!(!server.tool_is_allowed("browser_console_messages"));
-        assert!(server.tool_is_allowed("browser_click"));
-        assert!(server.tool_is_allowed("browser_evaluate"));
-        assert!(server.tool_is_allowed("browser_iframe_click"));
-        assert!(server.tool_is_allowed("browser_select_option"));
-
-        server.allow_detectable_tools = true;
-        assert!(server.tool_is_allowed("browser_console_messages"));
-    }
-
-    #[test]
-    fn strict_mode_rejects_detectable_options_inside_allowed_tools() {
-        let mut server = BrowserServer::new();
-        server.allow_detectable_tools = false;
-        let request = |tool: &'static str, arguments: serde_json::Value| {
-            CallToolRequestParams::new(tool).with_arguments(
-                arguments
-                    .as_object()
-                    .expect("test arguments must be an object")
-                    .clone(),
-            )
-        };
-
-        assert!(server
-            .enforce_detectable_argument_policy(&request(
-                "browser_evaluate",
-                serde_json::json!({"page":"p1", "expression":"1", "main_world":true})
-            ))
-            .is_err());
-        assert!(server
-            .enforce_detectable_argument_policy(&request(
-                "browser_evaluate",
-                serde_json::json!({"page":"p1", "expression":"1"})
-            ))
-            .is_ok());
-        server.allow_detectable_tools = true;
-        assert!(server
-            .enforce_detectable_argument_policy(&request(
-                "browser_evaluate",
-                serde_json::json!({"page":"p1", "expression":"1", "main_world":true})
-            ))
-            .is_ok());
-    }
-
-    #[test]
-    fn scoped_claim_and_release_arguments_cannot_select_another_owner() {
-        for tool in ["browser_claim_page", "browser_release_page"] {
-            let mut request =
-                CallToolRequestParams::new(tool).with_arguments(serde_json::Map::from_iter([(
-                    "owner".into(),
-                    serde_json::Value::String("attacker-selected".into()),
-                )]));
-            force_scoped_owner_argument(&mut request, "authenticated-owner");
-            assert_eq!(
-                request.arguments.unwrap().get("owner"),
-                Some(&serde_json::Value::String("authenticated-owner".into()))
-            );
-        }
-    }
-
-    #[test]
-    fn cli_parser_accepts_split_and_inline_values() {
-        let cli = parse_cli_from(
-            ["--port=9321", "--host", "127.0.0.1"]
-                .into_iter()
-                .map(str::to_string),
-        )
-        .unwrap();
-        assert_eq!(cli.port, Some(9321));
-        assert_eq!(cli.host, "127.0.0.1");
-    }
-
-    #[test]
-    fn cli_parser_accepts_detectable_tools_opt_in() {
-        std::env::remove_var("AB_ALLOW_DETECTABLE_TOOLS");
-        parse_cli_from(["--allow-detectable-tools"].into_iter().map(str::to_string)).unwrap();
-        assert_eq!(
-            std::env::var("AB_ALLOW_DETECTABLE_TOOLS").as_deref(),
-            Ok("1")
-        );
-        std::env::remove_var("AB_ALLOW_DETECTABLE_TOOLS");
-    }
-
-    #[test]
-    fn cli_parser_rejects_missing_invalid_and_unknown_options() {
-        for args in [vec!["--port"], vec!["--port", "0"], vec!["--porrt", "9321"]] {
-            assert!(parse_cli_from(args.into_iter().map(str::to_string)).is_err());
-        }
-    }
-
-    #[test]
-    fn connect_parser_requires_an_explicit_valid_port() {
-        assert_eq!(parse_connect_port("9222").unwrap(), 9222);
-        assert_eq!(parse_connect_port("http://127.0.0.1:9222").unwrap(), 9222);
-        assert!(parse_connect_port("http://127.0.0.1").is_err());
-    }
-
-    #[test]
-    fn loopback_detection_does_not_trust_hostname_prefixes() {
-        assert!(bind_address_is_loopback("127.0.0.1:9321"));
-        assert!(bind_address_is_loopback("[::1]:9321"));
-        assert!(bind_address_is_loopback("localhost:9321"));
-        assert!(!bind_address_is_loopback("127.example.com:9321"));
-        assert!(!bind_address_is_loopback("0.0.0.0:9321"));
-    }
-
-    #[test]
-    fn explicit_webauthn_config_distinguishes_incompatible_reinstall_requests() {
-        let installed = WebAuthnConfig {
-            transport: "internal".into(),
-            user_verified: true,
-            resident_key: true,
-        };
-        assert_eq!(installed, installed.clone());
-        assert_ne!(
-            installed,
-            WebAuthnConfig {
-                transport: "usb".into(),
-                user_verified: true,
-                resident_key: true,
-            }
-        );
-    }
-
-    #[test]
-    fn foreground_pointer_wheel_and_typing_tools_are_publicly_registered() {
-        let tools = BrowserServer::new().tool_router.list_all();
-        let names = tools
-            .iter()
-            .map(|tool| tool.name.as_ref())
-            .collect::<Vec<_>>();
-        assert!(names.contains(&"browser_activate_page"));
-        assert!(names.contains(&"browser_pointer"));
-        assert!(names.contains(&"browser_wheel"));
-        assert!(names.contains(&"browser_cancel_typing"));
-        assert!(names.contains(&"browser_iframe_hover"));
-        assert!(names.contains(&"browser_iframe_type"));
-    }
-
-    #[test]
-    fn browser_type_waits_by_default_and_background_typing_is_explicit() {
-        let blocking: TypeArgs = serde_json::from_value(serde_json::json!({
-            "page": "p1",
-            "selector": "#message",
-            "text": "hello"
-        }))
-        .unwrap();
-        assert!(blocking.wait);
-
-        let background: TypeArgs = serde_json::from_value(serde_json::json!({
-            "page": "p1",
-            "selector": "#message",
-            "text": "hello",
-            "wait": false
-        }))
-        .unwrap();
-        assert!(!background.wait);
-
-        let iframe: IframeTypeArgs = serde_json::from_value(serde_json::json!({
-            "page": "p1",
-            "frame_selector": "iframe#outer >> iframe#inner",
-            "selector": "#phone",
-            "text": "01012345678"
-        }))
-        .unwrap();
-        assert!(iframe.wait);
-    }
-
-    #[test]
-    fn wheel_input_rejects_invalid_coordinates_and_non_finite_numbers() {
-        assert!(validate_wheel_input(700.0, 650.0, 500.0).is_ok());
-        assert!(validate_wheel_input(-700.0, 650.0, 500.0).is_ok());
-        assert!(validate_wheel_input(700.0, -1.0, 500.0).is_err());
-        assert!(validate_wheel_input(700.0, 650.0, -1.0).is_err());
-        assert!(validate_wheel_input(f64::INFINITY, 650.0, 500.0).is_err());
-        assert!(validate_wheel_input(700.0, f64::NAN, 500.0).is_err());
-    }
-
-    #[test]
-    fn webdriver_false_and_undefined_are_both_human_browser_states() {
-        assert!(webdriver_value_is_human(&serde_json::json!("undefined")));
-        assert!(webdriver_value_is_human(&serde_json::json!("false")));
-        assert!(!webdriver_value_is_human(&serde_json::json!("true")));
-    }
-
-    #[test]
-    fn health_snapshot_tracks_launching_and_draining_without_state_lock() {
-        let mut state = State {
-            launching: true,
-            ..Default::default()
-        };
-        let health = state.health.clone();
-        health.publish(&state);
-        assert_eq!(health.snapshot.load().state, HEALTH_LAUNCHING);
-
-        state.launching = false;
-        state.health.begin_draining();
-        health.publish(&state);
-        let snapshot = health.snapshot.load();
-        assert_eq!(snapshot.state, HEALTH_DRAINING);
-        assert!(health.is_draining());
-    }
-
-    #[test]
-    fn browser_errors_include_a_machine_readable_class_and_generation() {
-        let state = State {
-            browser_generation: 7,
-            ..Default::default()
-        };
-        state.health.publish(&state);
-        let error = enrich_browser_error(fail("session command stalled after 30s"), &state.health);
-        let data = error.data.unwrap();
-        assert_eq!(data["class"], "page_stalled");
-        assert_eq!(data["generation"], 7);
-    }
-
-    #[tokio::test]
-    async fn draining_state_rejects_launch_without_starting_chrome() {
-        let server = BrowserServer::new();
-        {
-            let state = server.state.lock().await;
-            state.health.begin_draining();
-            state.health.publish(&state);
-        }
-        let error = match server.ensure_browser().await {
-            Ok(_) => panic!("draining state unexpectedly launched Chrome"),
-            Err(error) => error,
-        };
-        assert!(error.message.contains("draining"));
-    }
-
-    #[tokio::test]
-    async fn shutdown_start_never_waits_for_browser_or_session_locks() {
-        let state = Arc::new(Mutex::new(State::default()));
-        let health = state.lock().await.health.clone();
-        let sessions: SseSessions = Arc::new(Mutex::new(HashMap::new()));
-        let cancellation = CancellationToken::new();
-        let started = CancellationToken::new();
-
-        let _state_guard = state.lock().await;
-        let _sessions_guard = sessions.lock().await;
-        initiate_shutdown(&sessions, &health, &cancellation, &started);
-
-        assert!(health.is_draining());
-        assert!(cancellation.is_cancelled());
-        assert!(started.is_cancelled());
-    }
-
-    #[test]
-    fn recovery_circuit_opens_after_three_attempts_in_ten_minutes() {
-        let mut state = State::default();
-        assert!(BrowserServer::admit_recovery(&mut state).is_ok());
-        assert!(BrowserServer::admit_recovery(&mut state).is_ok());
-        assert!(BrowserServer::admit_recovery(&mut state).is_ok());
-        let error = BrowserServer::admit_recovery(&mut state).unwrap_err();
-        assert!(error.message.contains("circuit opened"));
-        assert!(state.recovery_cooldown_until.is_some());
-        let snapshot = state.health.snapshot.load();
-        assert_eq!(snapshot.recovery_attempts.len(), 3);
-        assert!(snapshot.cooldown_until.is_some());
-
-        state.recovery_cooldown_until = Some(
-            std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(1))
-                .unwrap(),
-        );
-        assert!(BrowserServer::admit_recovery(&mut state).is_ok());
-        assert_eq!(state.recovery_attempts.len(), 1);
-    }
-}
-
 struct Cli {
     port: Option<u16>,
     host: String,
@@ -5440,4 +4973,471 @@ fn initiate_shutdown(
         warn!("SSE session registry busy during shutdown; server drop will close connections");
     }
     shutdown_started.cancel();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        arm_dialog_handler_on_import, bind_address_is_loopback, constant_time_secret_eq,
+        enforce_scoped_owner, enrich_browser_error, fail, force_scoped_owner_argument,
+        initiate_shutdown, parse_allowed_tools, parse_cli_from, parse_connect_port,
+        release_owner_claim, snapshot_diff, truncate_text, validate_wheel_input,
+        webdriver_value_is_human, BrowserServer, IframeTypeArgs, SseSessions, State, TypeArgs,
+        WebAuthnConfig, DEFAULT_MAX_OUTPUT_LIMIT, HEALTH_DRAINING, HEALTH_LAUNCHING, REQUEST_OWNER,
+    };
+    use rmcp::model::CallToolRequestParams;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn imported_tabs_are_not_armed_under_ab_connect() {
+        assert!(arm_dialog_handler_on_import(false));
+        assert!(!arm_dialog_handler_on_import(true));
+    }
+
+    #[test]
+    fn capability_comparison_requires_an_exact_match() {
+        assert!(constant_time_secret_eq("한국어-token", "한국어-token"));
+        assert!(!constant_time_secret_eq("한국어-token", "other-token"));
+        assert!(!constant_time_secret_eq("short", "longer"));
+    }
+
+    #[test]
+    fn snapshot_diff_ignores_snapshot_scoped_ref_churn() {
+        let old = "button \"Save\" [ref=e1_1]\nStaticText \"Ready\"\n";
+        let new = "button \"Save\" [ref=e2_1]\nStaticText \"Ready\"\n";
+        assert_eq!(snapshot_diff(old, new), "(no visible change)");
+    }
+
+    #[test]
+    fn requested_output_limit_cannot_exceed_the_absolute_ceiling() {
+        // A caller requesting `usize::MAX` (or anything above the ceiling)
+        // must not force an unbounded allocation/response: the effective
+        // limit is capped, and oversized input is still truncated.
+        let oversized: String = "a".repeat(DEFAULT_MAX_OUTPUT_LIMIT + 10);
+        let truncated = truncate_text(oversized, usize::MAX);
+        assert!(truncated.len() <= DEFAULT_MAX_OUTPUT_LIMIT + "\n… (truncated)".len());
+        assert!(truncated.ends_with("\n… (truncated)"));
+    }
+
+    #[test]
+    fn text_truncation_respects_utf8_boundaries() {
+        assert_eq!(truncate_text("abcdef".into(), 3), "abc\n… (truncated)");
+        assert_eq!(truncate_text("한abcd".into(), 4), "한a\n… (truncated)");
+        assert_eq!(truncate_text("한글".into(), usize::MAX), "한글");
+    }
+
+    #[tokio::test]
+    async fn owner_mutations_are_pinned_to_the_request_scope() {
+        REQUEST_OWNER
+            .scope(Some("한국어-owner".to_string()), async {
+                assert!(enforce_scoped_owner("한국어-owner", "release").is_ok());
+                assert!(enforce_scoped_owner("other-owner", "release").is_err());
+            })
+            .await;
+    }
+
+    /// Loss is tracked per owner because a shared Chrome holds pages for
+    /// several owners at once. A single global flag is consumed by whichever
+    /// owner recovers first, after which every other owner is told it passed
+    /// a bad page id — the opposite of what happened to it.
+    #[tokio::test]
+    async fn each_owner_recovers_its_own_loss() {
+        let mut state = State::default();
+        state.page_owners.insert("p1".into(), "owner-a".into());
+        state.page_owners.insert("p2".into(), "owner-b".into());
+        state.lost_owners.insert("owner-a".into());
+        state.lost_owners.insert("owner-b".into());
+
+        // A recovers: only A's tombstone is consumed.
+        state.lost_owners.remove("owner-a");
+
+        REQUEST_OWNER
+            .scope(Some("owner-a".to_string()), async {
+                assert!(
+                    !BrowserServer::caller_lost_pages(&state),
+                    "owner-a already reopened a page"
+                );
+            })
+            .await;
+        REQUEST_OWNER
+            .scope(Some("owner-b".to_string()), async {
+                assert!(
+                    BrowserServer::caller_lost_pages(&state),
+                    "owner-b still lost its pages and must be told so"
+                );
+                let msg = BrowserServer::unresolved_page_error(&state, "p2").to_string();
+                assert!(
+                    msg.contains("browser was lost"),
+                    "owner-b deserves the recovery hint, got: {msg}"
+                );
+            })
+            .await;
+    }
+
+    /// The reap must record who lost something before it clears the maps,
+    /// otherwise the owners are unknowable a moment later.
+    #[test]
+    fn reaping_is_a_no_op_without_a_browser() {
+        let mut state = State::default();
+        assert!(!BrowserServer::reap_dead_browser(&mut state));
+        assert!(state.lost_owners.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_marker_explains_stale_page_ids() {
+        let mut state = State::default();
+        REQUEST_OWNER
+            .scope(Some("owner-a".to_string()), async {
+                let normal = BrowserServer::unresolved_page_error(&state, "p1").to_string();
+                assert!(
+                    normal.contains("unknown page or owner"),
+                    "expected the generic message, got: {normal}"
+                );
+            })
+            .await;
+
+        state.lost_owners.insert("owner-a".into());
+        REQUEST_OWNER
+            .scope(Some("owner-a".to_string()), async {
+                let lost = BrowserServer::unresolved_page_error(&state, "p1").to_string();
+                assert!(
+                    lost.contains("browser was lost") && lost.contains("browser_navigate"),
+                    "expected the recovery hint, got: {lost}"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn scoped_page_resolution_blocks_other_owners_for_activation_and_wheel() {
+        let mut state = State::default();
+        state.owners.insert("owner-a".into(), "p1".into());
+        state.owners.insert("owner-b".into(), "p2".into());
+        state.page_owners.insert("p1".into(), "owner-a".into());
+        state.page_owners.insert("p2".into(), "owner-b".into());
+
+        REQUEST_OWNER
+            .scope(Some("owner-a".to_string()), async {
+                assert_eq!(
+                    BrowserServer::resolve_page_id(&state, "owner-a"),
+                    Some("p1".into())
+                );
+                assert_eq!(
+                    BrowserServer::resolve_page_id(&state, "p1"),
+                    Some("p1".into())
+                );
+                assert_eq!(BrowserServer::resolve_page_id(&state, "owner-b"), None);
+                assert_eq!(BrowserServer::resolve_page_id(&state, "p2"), None);
+            })
+            .await;
+    }
+
+    #[test]
+    fn scoped_release_preserves_durable_page_ownership() {
+        let mut state = State::default();
+        state.owners.insert("owner-a".into(), "p1".into());
+        state.page_owners.insert("p1".into(), "owner-a".into());
+
+        assert_eq!(
+            release_owner_claim(&mut state, "owner-a", true),
+            Some("p1".into())
+        );
+        assert!(!state.owners.contains_key("owner-a"));
+        assert_eq!(
+            state.page_owners.get("p1").map(String::as_str),
+            Some("owner-a")
+        );
+    }
+
+    #[test]
+    fn configured_empty_allowlist_denies_every_tool() {
+        assert!(parse_allowed_tools(None).is_none());
+        assert_eq!(
+            parse_allowed_tools(Some(" , ".into())),
+            Some(Default::default())
+        );
+        assert_eq!(
+            parse_allowed_tools(Some("browser_pages, browser_pages, browser_close".into()))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn strict_mode_hides_observable_console_diagnostics_only() {
+        let mut server = BrowserServer::new();
+        server.allow_detectable_tools = false;
+        assert!(!server.tool_is_allowed("browser_console_messages"));
+        assert!(server.tool_is_allowed("browser_click"));
+        assert!(server.tool_is_allowed("browser_evaluate"));
+        assert!(server.tool_is_allowed("browser_iframe_click"));
+        assert!(server.tool_is_allowed("browser_select_option"));
+
+        server.allow_detectable_tools = true;
+        assert!(server.tool_is_allowed("browser_console_messages"));
+    }
+
+    #[test]
+    fn strict_mode_rejects_detectable_options_inside_allowed_tools() {
+        let mut server = BrowserServer::new();
+        server.allow_detectable_tools = false;
+        let request = |tool: &'static str, arguments: serde_json::Value| {
+            CallToolRequestParams::new(tool).with_arguments(
+                arguments
+                    .as_object()
+                    .expect("test arguments must be an object")
+                    .clone(),
+            )
+        };
+
+        assert!(server
+            .enforce_detectable_argument_policy(&request(
+                "browser_evaluate",
+                serde_json::json!({"page":"p1", "expression":"1", "main_world":true})
+            ))
+            .is_err());
+        assert!(server
+            .enforce_detectable_argument_policy(&request(
+                "browser_evaluate",
+                serde_json::json!({"page":"p1", "expression":"1"})
+            ))
+            .is_ok());
+        server.allow_detectable_tools = true;
+        assert!(server
+            .enforce_detectable_argument_policy(&request(
+                "browser_evaluate",
+                serde_json::json!({"page":"p1", "expression":"1", "main_world":true})
+            ))
+            .is_ok());
+    }
+
+    #[test]
+    fn scoped_claim_and_release_arguments_cannot_select_another_owner() {
+        for tool in ["browser_claim_page", "browser_release_page"] {
+            let mut request =
+                CallToolRequestParams::new(tool).with_arguments(serde_json::Map::from_iter([(
+                    "owner".into(),
+                    serde_json::Value::String("attacker-selected".into()),
+                )]));
+            force_scoped_owner_argument(&mut request, "authenticated-owner");
+            assert_eq!(
+                request.arguments.unwrap().get("owner"),
+                Some(&serde_json::Value::String("authenticated-owner".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn cli_parser_accepts_split_and_inline_values() {
+        let cli = parse_cli_from(
+            ["--port=9321", "--host", "127.0.0.1"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(cli.port, Some(9321));
+        assert_eq!(cli.host, "127.0.0.1");
+    }
+
+    #[test]
+    fn cli_parser_accepts_detectable_tools_opt_in() {
+        std::env::remove_var("AB_ALLOW_DETECTABLE_TOOLS");
+        parse_cli_from(["--allow-detectable-tools"].into_iter().map(str::to_string)).unwrap();
+        assert_eq!(
+            std::env::var("AB_ALLOW_DETECTABLE_TOOLS").as_deref(),
+            Ok("1")
+        );
+        std::env::remove_var("AB_ALLOW_DETECTABLE_TOOLS");
+    }
+
+    #[test]
+    fn cli_parser_rejects_missing_invalid_and_unknown_options() {
+        for args in [vec!["--port"], vec!["--port", "0"], vec!["--porrt", "9321"]] {
+            assert!(parse_cli_from(args.into_iter().map(str::to_string)).is_err());
+        }
+    }
+
+    #[test]
+    fn connect_parser_requires_an_explicit_valid_port() {
+        assert_eq!(parse_connect_port("9222").unwrap(), 9222);
+        assert_eq!(parse_connect_port("http://127.0.0.1:9222").unwrap(), 9222);
+        assert!(parse_connect_port("http://127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn loopback_detection_does_not_trust_hostname_prefixes() {
+        assert!(bind_address_is_loopback("127.0.0.1:9321"));
+        assert!(bind_address_is_loopback("[::1]:9321"));
+        assert!(bind_address_is_loopback("localhost:9321"));
+        assert!(!bind_address_is_loopback("127.example.com:9321"));
+        assert!(!bind_address_is_loopback("0.0.0.0:9321"));
+    }
+
+    #[test]
+    fn explicit_webauthn_config_distinguishes_incompatible_reinstall_requests() {
+        let installed = WebAuthnConfig {
+            transport: "internal".into(),
+            user_verified: true,
+            resident_key: true,
+        };
+        assert_eq!(installed, installed.clone());
+        assert_ne!(
+            installed,
+            WebAuthnConfig {
+                transport: "usb".into(),
+                user_verified: true,
+                resident_key: true,
+            }
+        );
+    }
+
+    #[test]
+    fn foreground_pointer_wheel_and_typing_tools_are_publicly_registered() {
+        let tools = BrowserServer::new().tool_router.list_all();
+        let names = tools
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"browser_activate_page"));
+        assert!(names.contains(&"browser_pointer"));
+        assert!(names.contains(&"browser_wheel"));
+        assert!(names.contains(&"browser_cancel_typing"));
+        assert!(names.contains(&"browser_iframe_hover"));
+        assert!(names.contains(&"browser_iframe_type"));
+    }
+
+    #[test]
+    fn browser_type_waits_by_default_and_background_typing_is_explicit() {
+        let blocking: TypeArgs = serde_json::from_value(serde_json::json!({
+            "page": "p1",
+            "selector": "#message",
+            "text": "hello"
+        }))
+        .unwrap();
+        assert!(blocking.wait);
+
+        let background: TypeArgs = serde_json::from_value(serde_json::json!({
+            "page": "p1",
+            "selector": "#message",
+            "text": "hello",
+            "wait": false
+        }))
+        .unwrap();
+        assert!(!background.wait);
+
+        let iframe: IframeTypeArgs = serde_json::from_value(serde_json::json!({
+            "page": "p1",
+            "frame_selector": "iframe#outer >> iframe#inner",
+            "selector": "#phone",
+            "text": "01012345678"
+        }))
+        .unwrap();
+        assert!(iframe.wait);
+    }
+
+    #[test]
+    fn wheel_input_rejects_invalid_coordinates_and_non_finite_numbers() {
+        assert!(validate_wheel_input(700.0, 650.0, 500.0).is_ok());
+        assert!(validate_wheel_input(-700.0, 650.0, 500.0).is_ok());
+        assert!(validate_wheel_input(700.0, -1.0, 500.0).is_err());
+        assert!(validate_wheel_input(700.0, 650.0, -1.0).is_err());
+        assert!(validate_wheel_input(f64::INFINITY, 650.0, 500.0).is_err());
+        assert!(validate_wheel_input(700.0, f64::NAN, 500.0).is_err());
+    }
+
+    #[test]
+    fn webdriver_false_and_undefined_are_both_human_browser_states() {
+        assert!(webdriver_value_is_human(&serde_json::json!("undefined")));
+        assert!(webdriver_value_is_human(&serde_json::json!("false")));
+        assert!(!webdriver_value_is_human(&serde_json::json!("true")));
+    }
+
+    #[test]
+    fn health_snapshot_tracks_launching_and_draining_without_state_lock() {
+        let mut state = State {
+            launching: true,
+            ..Default::default()
+        };
+        let health = state.health.clone();
+        health.publish(&state);
+        assert_eq!(health.snapshot.load().state, HEALTH_LAUNCHING);
+
+        state.launching = false;
+        state.health.begin_draining();
+        health.publish(&state);
+        let snapshot = health.snapshot.load();
+        assert_eq!(snapshot.state, HEALTH_DRAINING);
+        assert!(health.is_draining());
+    }
+
+    #[test]
+    fn browser_errors_include_a_machine_readable_class_and_generation() {
+        let state = State {
+            browser_generation: 7,
+            ..Default::default()
+        };
+        state.health.publish(&state);
+        let error = enrich_browser_error(fail("session command stalled after 30s"), &state.health);
+        let data = error.data.unwrap();
+        assert_eq!(data["class"], "page_stalled");
+        assert_eq!(data["generation"], 7);
+    }
+
+    #[tokio::test]
+    async fn draining_state_rejects_launch_without_starting_chrome() {
+        let server = BrowserServer::new();
+        {
+            let state = server.state.lock().await;
+            state.health.begin_draining();
+            state.health.publish(&state);
+        }
+        let error = match server.ensure_browser().await {
+            Ok(_) => panic!("draining state unexpectedly launched Chrome"),
+            Err(error) => error,
+        };
+        assert!(error.message.contains("draining"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_start_never_waits_for_browser_or_session_locks() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let health = state.lock().await.health.clone();
+        let sessions: SseSessions = Arc::new(Mutex::new(HashMap::new()));
+        let cancellation = CancellationToken::new();
+        let started = CancellationToken::new();
+
+        let _state_guard = state.lock().await;
+        let _sessions_guard = sessions.lock().await;
+        initiate_shutdown(&sessions, &health, &cancellation, &started);
+
+        assert!(health.is_draining());
+        assert!(cancellation.is_cancelled());
+        assert!(started.is_cancelled());
+    }
+
+    #[test]
+    fn recovery_circuit_opens_after_three_attempts_in_ten_minutes() {
+        let mut state = State::default();
+        assert!(BrowserServer::admit_recovery(&mut state).is_ok());
+        assert!(BrowserServer::admit_recovery(&mut state).is_ok());
+        assert!(BrowserServer::admit_recovery(&mut state).is_ok());
+        let error = BrowserServer::admit_recovery(&mut state).unwrap_err();
+        assert!(error.message.contains("circuit opened"));
+        assert!(state.recovery_cooldown_until.is_some());
+        let snapshot = state.health.snapshot.load();
+        assert_eq!(snapshot.recovery_attempts.len(), 3);
+        assert!(snapshot.cooldown_until.is_some());
+
+        state.recovery_cooldown_until = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap(),
+        );
+        assert!(BrowserServer::admit_recovery(&mut state).is_ok());
+        assert_eq!(state.recovery_attempts.len(), 1);
+    }
 }
